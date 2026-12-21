@@ -1,4 +1,5 @@
 import { PPTXSlide } from '../types/pptx';
+import { figmaImage } from './visualUtils';
 import { convertSlideElements } from './groupConverter';
 import { organizeElements } from '../structure/organize';
 
@@ -31,7 +32,7 @@ export async function createSlideFrame(
   if (slide.background) {
     if (slide.background.type === 'image' && slide.background.imageData) {
       try {
-        const image = figma.createImage(slide.background.imageData);
+        const image = figmaImage(slide.background.imageData);
         frame.fills = [{
           type: 'IMAGE',
           imageHash: image.hash,

@@ -1,3 +1,4 @@
+import { parseTableStyles } from './tableStyle';
 import JSZip from 'jszip';
 import {
   PPTXSlide,
@@ -8,7 +9,7 @@ import {
   emuToPixels,
 } from '../types/pptx';
 import { parseSlide } from './slideParser';
-import { parseSlideLayout, parseSlideMaster } from './layoutParser';
+import { parseSlideLayout, parseSlideMaster, parseListStyleLevels } from './layoutParser';
 import {
   parseXML,
   ParsedElement,
@@ -28,10 +29,68 @@ export interface PPTXParseResult {
 }
 
 /**
+ * A package already taken apart (path → XML text or raw bytes). The plugin
+ * receives decks this way from its UI, so nothing is unzipped or copied again
+ * in the sandbox. Slides that are absent are simply skipped (partial import).
+ */
+export type PackageFiles = Map<string, string | Uint8Array>;
+
+/** The few JSZip calls the parser makes, served from a PackageFiles map. */
+function packageAsZip(files: PackageFiles): JSZip {
+  const file = (path: string) => {
+    const value = files.get(path);
+    if (value === undefined) return null;
+    return {
+      dir: false,
+      async: async (type: 'string' | 'uint8array') => {
+        if (type === 'string') return typeof value === 'string' ? value : utf8Decode(value);
+        return typeof value === 'string' ? utf8Encode(value) : value;
+      },
+    };
+  };
+  const listing: Record<string, { dir: boolean }> = {};
+  for (const path of files.keys()) listing[path] = { dir: false };
+  return { file, files: listing, folder: () => ({}) } as unknown as JSZip;
+}
+
+function utf8Decode(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length;) {
+    const b = bytes[i++];
+    let cp = b;
+    if (b >= 0xf0) cp = ((b & 7) << 18) | ((bytes[i++] & 63) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
+    else if (b >= 0xe0) cp = ((b & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
+    else if (b >= 0xc0) cp = ((b & 31) << 6) | (bytes[i++] & 63);
+    out += String.fromCodePoint(cp);
+  }
+  return out;
+}
+
+function utf8Encode(text: string): Uint8Array {
+  const out: number[] = [];
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+  }
+  return new Uint8Array(out);
+}
+
+export interface ParseOptions {
+  /**
+   * Called once per media file before anything uses it; may return replacement
+   * bytes (the plugin downscales images Figma would refuse, see imageSize.ts).
+   */
+  prepareMedia?: (path: string, data: Uint8Array) => Promise<Uint8Array>;
+}
+
+/**
  * Parse a .pptx file
  */
-export async function parsePPTX(fileData: ArrayBuffer): Promise<PPTXParseResult> {
-  const zip = await JSZip.loadAsync(fileData);
+export async function parsePPTX(fileData: ArrayBuffer | PackageFiles, options: ParseOptions = {}): Promise<PPTXParseResult> {
+  const zip = fileData instanceof Map ? packageAsZip(fileData) : await JSZip.loadAsync(fileData);
 
   // Parse presentation.xml to get slide size and slide list
   const presentationXml = await zip.file('ppt/presentation.xml')?.async('string');
@@ -52,8 +111,17 @@ export async function parsePPTX(fileData: ArrayBuffer): Promise<PPTXParseResult>
   // Parse theme
   const theme = await parseTheme(zip, presRelationships);
 
+  // Text that names no size, font or colour anywhere in its own chain falls back
+  // to presentation.xml's defaultTextStyle (e.g. 18 pt for a plain text box).
+  const defaultTextStyleEl = getElementByLocalName(parseXML(presentationXml), 'defaultTextStyle');
+  const presentationTextStyle = defaultTextStyleEl ? parseListStyleLevels(defaultTextStyleEl, theme) : undefined;
+
   // Load all media files (shared across slides, layouts, masters)
-  const mediaFiles = await loadMediaFiles(zip);
+  const mediaFiles = await loadMediaFiles(zip, options.prepareMedia);
+
+  const tableStyles = parseTableStyles(await zip.file('ppt/tableStyles.xml')?.async('string'));
+
+  const diagrams = await loadDiagramFiles(zip);
 
   // Load all chart part XMLs (shared lookup by normalized path)
   const chartFiles = await loadChartFiles(zip);
@@ -63,7 +131,7 @@ export async function parsePPTX(fileData: ArrayBuffer): Promise<PPTXParseResult>
   for (const [, target] of presRelationships) {
     if (target.includes('slideMaster')) {
       const masterPath = normalizePptPath(target);
-      await loadAndCacheMaster(zip, masterPath, theme, masterCache);
+      await loadAndCacheMaster(zip, masterPath, theme, masterCache, mediaFiles);
     }
   }
 
@@ -107,8 +175,11 @@ export async function parsePPTX(fileData: ArrayBuffer): Promise<PPTXParseResult>
       mediaFiles,
       relationships: slideRelationships,
       chartFiles,
+      diagrams,
+      tableStyles,
       layout,
       master,
+      presentationTextStyle,
     };
 
     const slide = parseSlide(slideXml, i + 1, context);
@@ -143,6 +214,24 @@ async function loadChartFiles(zip: JSZip): Promise<Map<string, string>> {
 }
 
 /**
+ * SmartArt: PowerPoint saves the drawn result of every diagram next to its
+ * data (ppt/diagrams/drawingN.xml). Loaded up front, keyed like chart parts,
+ * so the synchronous slide parser can use it.
+ */
+async function loadDiagramFiles(zip: JSZip): Promise<Map<string, { xml: string; rels?: Map<string, string> }>> {
+  const out = new Map<string, { xml: string; rels?: Map<string, string> }>();
+  for (const p of Object.keys(zip.files)) {
+    const m = /^ppt\/diagrams\/((?:drawing|data)\d+\.xml)$/.exec(p);
+    if (!m) continue;
+    const xml = await zip.file(p)?.async('string');
+    if (!xml) continue;
+    const relsXml = await zip.file(`ppt/diagrams/_rels/${m[1]}.rels`)?.async('string');
+    out.set(`../diagrams/${m[1]}`, { xml, rels: relsXml ? parseRelationships(relsXml) : undefined });
+  }
+  return out;
+}
+
+/**
  * Normalize a relative path to an absolute ppt/ path.
  */
 function normalizePptPath(target: string): string {
@@ -159,13 +248,18 @@ async function loadAndCacheMaster(
   masterPath: string,
   theme: PPTXTheme | undefined,
   cache: Map<string, SlideMasterInfo>,
+  mediaFiles: Map<string, Uint8Array>,
 ): Promise<void> {
   if (cache.has(masterPath)) return;
 
   const masterXml = await zip.file(masterPath)?.async('string');
   if (!masterXml) return;
 
-  const masterInfo = parseSlideMaster(masterXml, theme);
+  const masterRelsPath = masterPath.replace(/slideMasters\/(slideMaster\d+\.xml)$/, 'slideMasters/_rels/$1.rels');
+  const masterRelsXml = await zip.file(masterRelsPath)?.async('string');
+  const masterRels = masterRelsXml ? parseRelationships(masterRelsXml) : new Map<string, string>();
+
+  const masterInfo = parseSlideMaster(masterXml, theme, masterRels, mediaFiles);
   cache.set(masterPath, masterInfo);
 }
 
@@ -408,17 +502,25 @@ async function parseTheme(
     }
   }
 
+  // Effect styles (shapes reference them via <p:style><a:effectRef idx>).
+  const effectStyleLst = getElementByLocalName(doc, 'effectStyleLst');
+  const effectStyles = effectStyleLst ? getChildrenByLocalName(effectStyleLst, 'effectStyle') : [];
+
   return {
     name: 'Theme',
     colors,
     fonts: { majorFont, minorFont, majorFontEA, minorFontEA },
+    effectStyles,
   };
 }
 
 /**
  * Load media files from the archive
  */
-async function loadMediaFiles(zip: JSZip): Promise<Map<string, Uint8Array>> {
+async function loadMediaFiles(
+  zip: JSZip,
+  prepareMedia?: ParseOptions['prepareMedia']
+): Promise<Map<string, Uint8Array>> {
   const mediaFiles = new Map<string, Uint8Array>();
 
   // Get all files in ppt/media/
@@ -431,9 +533,10 @@ async function loadMediaFiles(zip: JSZip): Promise<Map<string, Uint8Array>> {
     for (const filePath of files) {
       const file = zip.file(filePath);
       if (file && !file.dir) {
-        const data = await file.async('uint8array');
+        let data = await file.async('uint8array');
         // Store with relative path from slides folder
         const relativePath = `../media/${filePath.split('/').pop()}`;
+        if (prepareMedia) data = await prepareMedia(relativePath, data);
         mediaFiles.set(relativePath, data);
       }
     }

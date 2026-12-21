@@ -1,4 +1,5 @@
-import { PPTXTableElement, PPTXTableRow, PPTXTableCell, PPTXParagraph } from '../types/pptx';
+import { PPTXTableElement, PPTXTableRow, PPTXTableCell, PPTXParagraph, PPTXStroke } from '../types/pptx';
+import { rotateAboutCenter } from './visualUtils';
 import { paragraphsToPlainText, createStyledTextNode } from './textConverter';
 
 // Default text color (black)
@@ -50,9 +51,9 @@ export async function convertTableElement(
       const cellHeight = getCellHeight(element.rows, rowIndex, rowHeight, cell.rowSpan || 1);
 
       const cellFrame = await createCellFrame(cell, cellWidth, cellHeight);
+      tableFrame.appendChild(cellFrame);
       cellFrame.x = currentX;
       cellFrame.y = currentY;
-      tableFrame.appendChild(cellFrame);
 
       colIndex += span;
     }
@@ -61,9 +62,7 @@ export async function convertTableElement(
   }
 
   // Apply rotation if present
-  if (element.rotation) {
-    tableFrame.rotation = -element.rotation;
-  }
+  rotateAboutCenter(tableFrame, element.rotation, { x: tableFrame.x + tableFrame.width / 2, y: tableFrame.y + tableFrame.height / 2 });
 
   parent.appendChild(tableFrame);
   return tableFrame;
@@ -81,32 +80,18 @@ async function createCellFrame(
   cellFrame.name = 'Cell';
   cellFrame.resize(width, height);
 
-  // Apply background color
-  if (cell.backgroundColor) {
-    cellFrame.fills = [{
-      type: 'SOLID',
-      color: hexToRgb(cell.backgroundColor),
-    }];
-  } else {
-    cellFrame.fills = [{
-      type: 'SOLID',
-      color: { r: 1, g: 1, b: 1 },
-    }];
-  }
-
-  // Apply borders
-  const strokeWeight = 1;
-  cellFrame.strokes = [{
-    type: 'SOLID',
-    color: { r: 0.8, g: 0.8, b: 0.8 },
-  }];
-  cellFrame.strokeWeight = strokeWeight;
+  // Fill: the table style's or the cell's own; none means see-through, as in PowerPoint.
+  cellFrame.fills = cell.backgroundColor
+    ? [{ type: 'SOLID', color: hexToRgb(cell.backgroundColor), opacity: cell.backgroundOpacity ?? 1 }]
+    : [];
+  cellFrame.clipsContent = false;
+  applyCellBorders(cellFrame, cell, width, height);
 
   // Add cell content
   if (cell.content && cell.content.length > 0) {
     const text = paragraphsToPlainText(cell.content);
     if (text.trim()) {
-      const padding = cell.padding || { top: 4, right: 4, bottom: 4, left: 4 };
+      const padding = cell.padding || { top: 3.6, right: 7.2, bottom: 3.6, left: 7.2 };
       const contentWidth = Math.max(1, width - padding.left - padding.right);
       const contentHeight = Math.max(1, height - padding.top - padding.bottom);
 
@@ -115,13 +100,53 @@ async function createCellFrame(
         defaultColor: DEFAULT_TEXT_COLOR,
         verticalAlign: mapVerticalAlign(cell.verticalAlign),
       });
+      cellFrame.appendChild(textNode);
       textNode.x = padding.left;
       textNode.y = padding.top;
-      cellFrame.appendChild(textNode);
     }
   }
 
   return cellFrame;
+}
+
+/**
+ * Cell borders. A frame has one stroke paint with a weight per side, which
+ * covers the usual case (all borders one colour) and keeps the cell a single
+ * editable layer. Sides in another colour are drawn as thin bars on top.
+ */
+function applyCellBorders(cellFrame: FrameNode, cell: PPTXTableCell, width: number, height: number): void {
+  const sides = [
+    { key: 'Top', stroke: cell.borderTop },
+    { key: 'Right', stroke: cell.borderRight },
+    { key: 'Bottom', stroke: cell.borderBottom },
+    { key: 'Left', stroke: cell.borderLeft },
+  ] as const;
+  const paintKey = (s: PPTXStroke) => `${s.color.toLowerCase()}/${s.opacity ?? 1}`;
+  const counts = new Map<string, number>();
+  for (const s of sides) if (s.stroke) counts.set(paintKey(s.stroke), (counts.get(paintKey(s.stroke)) || 0) + 1);
+  if (!counts.size) { cellFrame.strokes = []; return; }
+  const main = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+
+  const first = sides.find((s) => s.stroke && paintKey(s.stroke) === main)!.stroke!;
+  cellFrame.strokes = [{ type: 'SOLID', color: hexToRgb(first.color), opacity: first.opacity ?? 1 }];
+  cellFrame.strokeAlign = 'CENTER';
+  for (const s of sides) {
+    const weight = s.stroke && paintKey(s.stroke) === main ? s.stroke.width : 0;
+    (cellFrame as any)[`stroke${s.key}Weight`] = weight;
+  }
+
+  for (const s of sides) {
+    if (!s.stroke || paintKey(s.stroke) === main) continue;
+    const w = s.stroke.width;
+    const bar = figma.createRectangle();
+    bar.name = `Border ${s.key.toLowerCase()}`;
+    bar.fills = [{ type: 'SOLID', color: hexToRgb(s.stroke.color), opacity: s.stroke.opacity ?? 1 }];
+    const horizontal = s.key === 'Top' || s.key === 'Bottom';
+    bar.resize(horizontal ? width : w, horizontal ? w : height);
+    cellFrame.appendChild(bar);
+    bar.x = s.key === 'Right' ? width - w / 2 : s.key === 'Left' ? -w / 2 : 0;
+    bar.y = s.key === 'Bottom' ? height - w / 2 : s.key === 'Top' ? -w / 2 : 0;
+  }
 }
 
 /**

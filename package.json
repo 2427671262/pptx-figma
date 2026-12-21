@@ -1,7 +1,8 @@
 {
-  "name": "pptx-to-figma",
-  "version": "1.2.0",
-  "description": "Import PowerPoint (.pptx) files into Figma as editable elements",
+  "name": "pptx-figma",
+  "version": "2.0.0",
+  "description": "Figma plugin: import PowerPoint (.pptx) as editable layers and export Figma frames back to editable .pptx",
+  "license": "MIT",
   "main": "dist/code.js",
   "scripts": {
     "build": "npm run build:ui && npm run build:code",
@@ -14,7 +15,15 @@
     "render": "tsx test/harness/convert.ts",
     "diff": "tsx test/harness/diff.ts",
     "test:parse": "tsx test/harness/check-parse.ts",
-    "test:structure": "tsx test/harness/check-structure.ts"
+    "test:structure": "tsx test/harness/check-structure.ts",
+    "test:p0": "tsx test/harness/check-p0.ts",
+    "test:real-fixes": "tsx test/harness/check-real-fixes.ts",
+    "test:export": "tsx test/harness/check-export.ts",
+    "test:slim": "tsx test/harness/check-slim.ts",
+    "test:visual": "tsx test/harness/score.ts sample",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "npm run typecheck && npm run test:p0 && npm run test:structure && npm run test:real-fixes && npm run test:export && npm run test:slim && npm run test:sample",
+    "test:sample": "tsx test/harness/check-sample.ts"
   },
   "devDependencies": {
     "@figma/plugin-typings": "^1.98.0",
@@ -28,5 +37,21 @@
   "dependencies": {
     "fast-xml-parser": "^5.3.2",
     "jszip": "^3.10.1"
+  },
+  "keywords": [
+    "figma",
+    "figma-plugin",
+    "pptx",
+    "powerpoint",
+    "import",
+    "export"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2427671262/pptx-figma.git"
+  },
+  "homepage": "https://github.com/2427671262/pptx-figma#readme",
+  "bugs": {
+    "url": "https://github.com/2427671262/pptx-figma/issues"
   }
 }

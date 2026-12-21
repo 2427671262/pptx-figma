@@ -1,4 +1,6 @@
-import { PPTXChartElement, PPTXChartSeries } from '../types/pptx';
+import { PPTXChartElement, PPTXChartSeries, PPTXChartTextStyle, PPTXFill } from '../types/pptx';
+import { fillToPaints, rotateAboutCenter, figmaImage } from './visualUtils';
+import { resolveAndLoadFont } from './fontResolver';
 
 /**
  * IMPORTANT positioning note: Figma's appendChild preserves a node's *absolute*
@@ -48,12 +50,14 @@ export async function convertChartElement(
   const frame = figma.createFrame();
   frame.name = element.name || `Chart (${element.chartType})`;
   frame.resize(Math.max(element.width, 1), Math.max(element.height, 1));
-  frame.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
-  frame.clipsContent = true;
+  // chartSpace spPr: absent → PowerPoint's default white; <a:noFill/> → transparent.
+  frame.fills = element.chartFill ? fillToPaints(element.chartFill, element.width, element.height) : [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
+  // Data labels may sit slightly outside the chart box, as in PowerPoint.
+  frame.clipsContent = false;
   parent.appendChild(frame);
   frame.x = element.x;
   frame.y = element.y;
-  if (element.rotation) frame.rotation = -element.rotation;
+  rotateAboutCenter(frame, element.rotation, { x: element.x + element.width / 2, y: element.y + element.height / 2 });
 
   const W = frame.width;
   const hasData =
@@ -73,6 +77,8 @@ export async function convertChartElement(
       renderUnsupported(frame, element, top);
     } else if (element.chartType === 'pie' || element.chartType === 'doughnut') {
       renderPie(frame, element, top);
+    } else if ((element.chartType === 'column' || element.chartType === 'bar') && (element.valAxis || element.catAxis)) {
+      await renderStyledBars(frame, element, top);
     } else {
       renderCartesian(frame, element, top);
     }
@@ -174,6 +180,229 @@ function renderCartesian(frame: FrameNode, el: PPTXChartElement, top: number): v
   }
 }
 
+/**
+ * Column / bar chart drawn from the chart's own look: background and plot fills,
+ * plot layout, gap width and overlap, per-point gradient fills, axes that are
+ * hidden or shown, gridlines only when the file has them, and value labels with
+ * their own font, colour, number format and manual offsets.
+ */
+async function renderStyledBars(frame: FrameNode, el: PPTXChartElement, top: number): Promise<void> {
+  const W = frame.width;
+  const H = frame.height;
+  const horizontal = el.chartType === 'bar';
+  const cats = el.categories;
+  const series = el.series;
+  const n = Math.max(cats.length, ...series.map((s) => s.values.length), 1);
+  const valAx = el.valAxis;
+  const catAx = el.catAxis;
+  const baseStyle: PPTXChartTextStyle = { fontSize: 10, color: '#595959', ...(el.textStyle || {}) };
+
+  const anyLabels = series.some((s) => s.dataLabels?.showValue || Object.values(s.dataLabels?.points || {}).some((p) => p.show));
+  const labelSize = Math.max(...series.map((s) => s.dataLabels?.style?.fontSize || baseStyle.fontSize || 10));
+
+  // Plot box: manual layout when the file has one, else PowerPoint-like margins.
+  let plot: { x: number; y: number; w: number; h: number };
+  if (el.plotLayout) {
+    plot = { x: el.plotLayout.x * W, y: el.plotLayout.y * H, w: el.plotLayout.w * W, h: el.plotLayout.h * H };
+  } else {
+    const pad = Math.min(W, H) * 0.03;
+    const axisFont = (valAx?.style?.fontSize || baseStyle.fontSize || 10);
+    const catFont = (catAx?.style?.fontSize || baseStyle.fontSize || 10);
+    const valSpace = valAx && !valAx.deleted ? axisFont * 3.2 : 0;
+    const catSpace = catAx && !catAx.deleted ? catFont * 1.8 : 0;
+    const labelSpace = anyLabels ? labelSize * 1.6 : 0;
+    const legendSpace = el.legend ? 20 : 0;
+    plot = horizontal
+      ? { x: pad + catSpace * 3, y: top + pad, w: W - pad * 2 - catSpace * 3 - labelSpace * 2, h: H - top - pad * 2 - valSpace / 3 - legendSpace }
+      : { x: pad + valSpace, y: top + pad + labelSpace, w: W - pad * 2 - valSpace, h: H - top - pad * 2 - labelSpace - catSpace - legendSpace };
+  }
+  if (plot.w < 4 || plot.h < 4) return;
+  if (el.plotFill && el.plotFill.type !== 'none') addPaintRect(frame, plot.x, plot.y, plot.w, plot.h, fillToPaints(el.plotFill, plot.w, plot.h));
+
+  // Value range.
+  let dataMax = -Infinity, dataMin = Infinity;
+  if (el.stacked) {
+    for (let ci = 0; ci < n; ci++) {
+      let sum = 0;
+      for (const s of series) sum += s.values[ci] ?? 0;
+      dataMax = Math.max(dataMax, sum); dataMin = Math.min(dataMin, sum);
+    }
+  } else {
+    for (const s of series) for (const v of s.values) { dataMax = Math.max(dataMax, v); dataMin = Math.min(dataMin, v); }
+  }
+  if (!isFinite(dataMax)) { dataMax = 1; dataMin = 0; }
+  const min = valAx?.min ?? Math.min(0, niceFloor(dataMin));
+  const max = valAx?.max ?? autoAxisMax(min, dataMax);
+  const span = max - min || 1;
+  const base = Math.min(Math.max(0, min), max);
+  const valLen = horizontal ? plot.w : plot.h;
+  const toPos = (v: number) => ((Math.min(Math.max(v, min), max) - min) / span) * valLen;
+
+  // Gridlines and value axis labels only when the file shows them.
+  const step = niceStep(span / 5);
+  if (valAx?.gridlines || (valAx && !valAx.deleted)) {
+    const fmt = valAx.numFmt;
+    for (let v = min; v <= max + step * 1e-6; v += step) {
+      const p = toPos(v);
+      if (valAx.gridlines) {
+        const g = valAx.gridlines;
+        if (horizontal) addLine(frame, plot.x + p, plot.y, plot.x + p, plot.y + plot.h, hexToRgb(g.color), g.width, g.opacity);
+        else addLine(frame, plot.x, plot.y + plot.h - p, plot.x + plot.w, plot.y + plot.h - p, hexToRgb(g.color), g.width, g.opacity);
+      }
+      if (!valAx.deleted) {
+        const st = { ...baseStyle, ...(valAx.style || {}) };
+        if (horizontal) await addStyledText(frame, formatValue(v, fmt), st, plot.x + p, plot.y + plot.h + 2, 'CENTER', 'TOP');
+        else await addStyledText(frame, formatValue(v, fmt), st, plot.x - 4, plot.y + plot.h - p, 'RIGHT', 'CENTER');
+      }
+    }
+  }
+  if (valAx?.line) {
+    const l = valAx.line;
+    if (horizontal) addLine(frame, plot.x, plot.y + plot.h, plot.x + plot.w, plot.y + plot.h, hexToRgb(l.color), l.width, l.opacity);
+    else addLine(frame, plot.x, plot.y, plot.x, plot.y + plot.h, hexToRgb(l.color), l.width, l.opacity);
+  }
+
+  // Bar geometry: slot = s bars (minus overlaps) + one gap (gapWidth % of a bar).
+  const sCount = el.stacked ? 1 : Math.max(series.length, 1);
+  const gap = (el.gapWidth ?? 150) / 100;
+  const overlap = el.stacked ? 1 : (el.overlap ?? 0) / 100;
+  const slot = (horizontal ? plot.h : plot.w) / n;
+  const barW = slot / (sCount - (sCount - 1) * overlap + gap);
+  const groupW = barW * (sCount - (sCount - 1) * overlap);
+  const basePos = toPos(base);
+
+  const labels: Array<() => Promise<void>> = [];
+  for (let ci = 0; ci < n; ci++) {
+    let stackPos = basePos;
+    for (let si = 0; si < series.length; si++) {
+      const ser = series[si];
+      const v = ser.values[ci];
+      if (v === undefined || !isFinite(v)) continue;
+      const fill: PPTXFill | undefined = ser.pointFills?.[ci] || ser.fill || (ser.color ? { type: 'solid', color: ser.color } : undefined);
+      const along = (slot - groupW) / 2 + (el.stacked ? 0 : si * barW * (1 - overlap));
+      let from = basePos, to = toPos(el.stacked ? base + 0 : v);
+      if (el.stacked) { from = stackPos; to = stackPos + (toPos(v + base) - basePos); stackPos = to; }
+      const lo = Math.min(from, to), len = Math.max(Math.abs(to - from), 0.5);
+      let rx: number, ry: number, rw: number, rh: number;
+      if (horizontal) { rx = plot.x + lo; ry = plot.y + ci * slot + along; rw = len; rh = barW; }
+      else { rx = plot.x + ci * slot + along; ry = plot.y + plot.h - lo - len; rw = barW; rh = len; }
+      const paints = fill ? fillToPaints(fill, rw, rh) : [{ type: 'SOLID', color: PALETTE[si % PALETTE.length] } as SolidPaint];
+      addPaintRect(frame, rx, ry, rw, rh, paints);
+
+      // Value label (outside end by default).
+      const dl = ser.dataLabels;
+      const pt = dl?.points?.[ci];
+      const show = pt?.show ?? dl?.showValue ?? false;
+      if (show) {
+        const st: PPTXChartTextStyle = { ...baseStyle, ...(dl?.style || {}), ...(pt?.style || {}) };
+        const text = formatValue(v, dl?.numFmt || ser.formatCode);
+        const dx = (pt?.dx || 0) * W, dy = (pt?.dy || 0) * H;
+        const pos = dl?.position || 'outEnd';
+        labels.push(async () => {
+          if (horizontal) {
+            const x = pos === 'ctr' ? rx + rw / 2 : pos === 'inEnd' ? rx + rw - 2 : rx + rw + 3;
+            await addStyledText(frame, text, st, x + dx, ry + rh / 2 + dy, pos === 'ctr' ? 'CENTER' : pos === 'inEnd' ? 'RIGHT' : 'LEFT', 'CENTER');
+          } else {
+            const y = pos === 'ctr' ? ry + rh / 2 : pos === 'inEnd' ? ry + 2 : ry - 2;
+            await addStyledText(frame, text, st, rx + rw / 2 + dx, y + dy, 'CENTER', pos === 'ctr' ? 'CENTER' : pos === 'inEnd' ? 'TOP' : 'BOTTOM');
+          }
+        });
+      }
+    }
+    if (catAx && !catAx.deleted && cats[ci] !== undefined) {
+      const st = { ...baseStyle, ...(catAx.style || {}) };
+      if (horizontal) await addStyledText(frame, cats[ci], st, plot.x - 4, plot.y + ci * slot + slot / 2, 'RIGHT', 'CENTER');
+      else await addStyledText(frame, cats[ci], st, plot.x + ci * slot + slot / 2, plot.y + plot.h + 3, 'CENTER', 'TOP');
+    }
+  }
+  // Labels last so they sit above every bar.
+  for (const draw of labels) await draw();
+
+  if (el.legend) {
+    const named = series.filter((s) => s.name);
+    if (named.length) drawLegend(frame, named.map((s) => ({ label: s.name!, color: seriesColor(s, series.indexOf(s)) })), H - 18, W);
+  }
+}
+
+/** Text anchored at (x, y) by its horizontal / vertical alignment, in the run's real font. */
+async function addStyledText(
+  frame: FrameNode, characters: string, st: PPTXChartTextStyle, x: number, y: number,
+  h: 'LEFT' | 'CENTER' | 'RIGHT', v: 'TOP' | 'CENTER' | 'BOTTOM',
+): Promise<TextNode> {
+  const t = figma.createText();
+  const font = await resolveAndLoadFont(st.fontFamily || 'Inter', !!st.bold, false);
+  t.fontName = font;
+  t.characters = characters;
+  t.fontSize = st.fontSize || 10;
+  t.fills = [{ type: 'SOLID', color: hexToRgb(st.color || '#595959') }];
+  t.textAutoResize = 'WIDTH_AND_HEIGHT';
+  t.textAlignHorizontal = h;
+  frame.appendChild(t);
+  t.x = h === 'LEFT' ? x : h === 'CENTER' ? x - t.width / 2 : x - t.width;
+  t.y = v === 'TOP' ? y : v === 'CENTER' ? y - t.height / 2 : y - t.height;
+  return t;
+}
+
+function addPaintRect(frame: FrameNode, x: number, y: number, w: number, h: number, paints: Paint[]): void {
+  const rect = figma.createRectangle();
+  rect.resize(Math.max(w, 0.01), Math.max(h, 0.01));
+  rect.fills = paints;
+  frame.appendChild(rect);
+  rect.x = x;
+  rect.y = y;
+}
+
+/** PowerPoint-like automatic maximum: next major step above the data, with a little headroom. */
+function autoAxisMax(min: number, dataMax: number): number {
+  if (dataMax <= min) return min + 1;
+  const step = niceStep((dataMax - min) / 5);
+  let m = min + Math.ceil((dataMax - min) / step) * step;
+  if (m - dataMax < step * 0.05) m += step;
+  return m;
+}
+
+function niceStep(raw: number): number {
+  if (!(raw > 0)) return 1;
+  const exp = Math.floor(Math.log10(raw));
+  const base = Math.pow(10, exp);
+  const f = raw / base;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * base;
+}
+
+function niceFloor(v: number): number {
+  if (v >= 0) return 0;
+  return -niceMax(-v);
+}
+
+/**
+ * Excel number format, the parts that show up in chart labels: decimals,
+ * thousands separators, percent, literal prefix/suffix. "General" prints the
+ * value as is (up to 10 significant digits).
+ */
+export function formatValue(v: number, code?: string): string {
+  if (!code || /^general$/i.test(code.trim())) return String(parseFloat(v.toPrecision(10)));
+  const sections = code.split(';');
+  let sec = sections[0];
+  if (v < 0 && sections[1]) { sec = sections[1]; v = Math.abs(v); }
+  else if (v === 0 && sections[2] && !/"-"/.test(sections[2]) && !/\?/.test(sections[2])) sec = sections[2];
+  // Drop padding (_x), fill (*x), colour/condition brackets; keep quoted text.
+  sec = sec.replace(/_./g, '').replace(/\*./g, '').replace(/\[[^\]]*\]/g, '');
+  if (sec.includes('%')) v *= 100;
+  // Blank out quoted literals so their characters don't look like placeholders.
+  const masked = sec.replace(/"[^"]*"/g, (q) => ' '.repeat(q.length));
+  const m = /[#0,]*[#0](\.([0#]+))?/.exec(masked);
+  if (!m) return String(parseFloat(v.toPrecision(10)));
+  const decimals = m[2] ? m[2].length : 0;
+  let num = Math.abs(v).toFixed(decimals);
+  if (/[#0],[#0]/.test(m[0])) {
+    const [ip, fp] = num.split('.');
+    num = ip.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (fp ? '.' + fp : '');
+  }
+  if (v < 0) num = '-' + num;
+  const lit = (t: string) => t.replace(/"/g, '').replace(/\\(.)/g, '$1').trim();
+  return `${lit(sec.slice(0, m.index))}${num}${lit(sec.slice(m.index + m[0].length))}`;
+}
+
 /** Pie / doughnut. */
 function renderPie(frame: FrameNode, el: PPTXChartElement, top: number): void {
   const PAD = 10;
@@ -233,12 +462,12 @@ function addRect(frame: FrameNode, x: number, y: number, w: number, h: number, c
   rect.y = y;
 }
 
-function addLine(frame: FrameNode, x1: number, y1: number, x2: number, y2: number, color: RGB): void {
+function addLine(frame: FrameNode, x1: number, y1: number, x2: number, y2: number, color: RGB, weight = 1, opacity = 1): void {
   const line = figma.createLine();
   const dx = x2 - x1, dy = y2 - y1;
   line.resize(Math.max(Math.sqrt(dx * dx + dy * dy), 0.01), 0);
-  line.strokes = [{ type: 'SOLID', color }];
-  line.strokeWeight = 1;
+  line.strokes = [{ type: 'SOLID', color, opacity }];
+  line.strokeWeight = weight;
   frame.appendChild(line);
   line.x = x1;
   line.y = y1;
@@ -397,7 +626,7 @@ async function createChartFromImage(
   frame.name = element.name || `Chart (${element.chartType})`;
   frame.resize(Math.max(element.width, 1), Math.max(element.height, 1));
   try {
-    const image = figma.createImage(element.imageData!);
+    const image = figmaImage(element.imageData!);
     frame.fills = [{ type: 'IMAGE', imageHash: image.hash, scaleMode: 'FILL' }];
   } catch (error) {
     console.error('Error creating chart image:', error);
@@ -406,6 +635,6 @@ async function createChartFromImage(
   parent.appendChild(frame);
   frame.x = element.x;
   frame.y = element.y;
-  if (element.rotation) frame.rotation = -element.rotation;
+  rotateAboutCenter(frame, element.rotation, { x: element.x + element.width / 2, y: element.y + element.height / 2 });
   return frame;
 }

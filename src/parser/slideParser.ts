@@ -1,3 +1,4 @@
+import { parseTableFlags, styleCell, fillOf, strokeOf, CellLook } from './tableStyle';
 import {
   PPTXSlide,
   PPTXElement,
@@ -12,13 +13,16 @@ import {
   PPTXTableCell,
   PPTXShapeType,
   PPTXFill,
+  PPTXBodyProps,
   PPTXStroke,
+  PPTXLineEnd,
   PPTXBackground,
   PlaceholderDef,
   TextStyleDef,
   emuToPixels,
   ConversionContext,
 } from '../types/pptx';
+import { parseCornerAdj, parseShapeEffects, parseRunEffects, ROUNDED_RECT_PRESETS } from './visuals';
 import {
   parseXML,
   ParsedElement,
@@ -31,12 +35,16 @@ import {
   getAttributeAsNumber,
   getTextContent,
   parseColor,
+  parseColorAlpha,
+  parseGradientFill,
   parseLineProperties,
   parseFillProperties,
   resolveThemeFont,
 } from './xmlUtils';
-import { parseBackground } from './layoutParser';
+import { parseBackground, readShowMasterSp, parseListStyleLevels, mergeTextStyles, parseLineSpacing, parseParagraphSpace } from './layoutParser';
 import { parseChart } from './chartParser';
+import { parseCustomGeometry, CustomPath } from './customGeometry';
+import { presetPaths } from './presetGeometry';
 
 /**
  * Parse a slide XML content.
@@ -50,9 +58,16 @@ export function parseSlide(
   const doc = parseXML(slideXml);
   const elements: PPTXElement[] = [];
 
-  // 1. Add layout decoration elements first (behind slide content)
-  if (context.layout?.elements) {
-    elements.push(...context.layout.elements);
+  // 1. Decorations behind the slide content: master graphics, then layout
+  //    graphics. "Hide background graphics" on the slide hides both; a layout
+  //    with showMasterSp="0" hides only the master's.
+  if (readShowMasterSp(doc)) {
+    if (context.layout?.showMasterSp !== false && context.master?.elements) {
+      elements.push(...context.master.elements);
+    }
+    if (context.layout?.elements) {
+      elements.push(...context.layout.elements);
+    }
   }
 
   // 2. Parse slide-specific elements (on top of layout elements)
@@ -96,6 +111,46 @@ function parseShapeTree(
 }
 
 /**
+ * Parse the non-placeholder elements of a layout or master shape tree.
+ * Placeholders there only define position/style for slides and are never drawn.
+ */
+export function parseDecorationTree(spTree: ParsedElement, context: ConversionContext): PPTXElement[] {
+  const out: PPTXElement[] = [];
+  for (const { name, element } of getChildren(spTree)) {
+    if (isPlaceholderElement(element)) continue;
+    const parsed = parseElement(name, element, context);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+function isPlaceholderElement(element: ParsedElement): boolean {
+  for (const nvName of ['nvSpPr', 'nvPicPr', 'nvGraphicFramePr', 'nvGrpSpPr', 'nvCxnSpPr']) {
+    const nv = getChildByLocalName(element, nvName);
+    if (!nv) continue;
+    const nvPr = getChildByLocalName(nv, 'nvPr');
+    return !!(nvPr && getChildByLocalName(nvPr, 'ph'));
+  }
+  return false;
+}
+
+/**
+ * Visible image region of a <p:blipFill>: <a:srcRect> crops (positive) or pads
+ * (negative) each edge, in 1/1000 %. PowerPoint stretches that region to the
+ * frame without keeping the aspect ratio. A flipped frame mirrors the region.
+ */
+function parseBlipCrop(
+  blipFill: ParsedElement,
+): { l: number; t: number; r: number; b: number } | undefined {
+  // In image space: the converter mirrors the whole (cropped) picture for flips.
+  const srcRect = getChildByLocalName(blipFill, 'srcRect');
+  const f = (k: string) => (srcRect ? getAttributeAsNumber(srcRect, k, 0) / 100000 : 0);
+  const l = f('l'), t = f('t'), r = f('r'), b = f('b');
+  if (l === 0 && t === 0 && r === 0 && b === 0) return undefined;
+  return { l, t, r, b };
+}
+
+/**
  * Parse a single element
  */
 function parseElement(
@@ -106,6 +161,30 @@ function parseElement(
   // Get local name (remove namespace prefix)
   const localName = elementName.includes(':') ? elementName.split(':')[1] : elementName;
 
+  const parsed = parseElementByType(localName, element, context);
+  // <p:cNvPr hidden="1">: hidden in PowerPoint's Selection Pane. Keep it (it
+  // stays editable) but hide the layer, or it covers what PowerPoint shows.
+  if (parsed && isHiddenElement(element)) parsed.hidden = true;
+  return parsed;
+}
+
+function isHiddenElement(element: ParsedElement): boolean {
+  for (const nvName of ['nvSpPr', 'nvPicPr', 'nvGraphicFramePr', 'nvGrpSpPr', 'nvCxnSpPr']) {
+    const nv = getChildByLocalName(element, nvName);
+    const cNvPr = nv ? getChildByLocalName(nv, 'cNvPr') : null;
+    if (cNvPr) {
+      const h = getAttribute(cNvPr, 'hidden');
+      return h === '1' || h === 'true';
+    }
+  }
+  return false;
+}
+
+function parseElementByType(
+  localName: string,
+  element: ParsedElement,
+  context: ConversionContext
+): PPTXElement | null {
   switch (localName) {
     case 'sp': // Shape
       return parseShape(element, context);
@@ -138,7 +217,7 @@ function parseShape(
   const ph = nvPr ? getChildByLocalName(nvPr, 'ph') : null;
 
   // Try to get position from slide's spPr
-  let position: { x: number; y: number; width: number; height: number; rotation?: number } | null = null;
+  let position: { x: number; y: number; width: number; height: number; rotation?: number; flipH?: boolean; flipV?: boolean } | null = null;
   let defaultTextStyle: TextStyleDef | undefined;
 
   const xfrm = spPr ? getChildByLocalName(spPr, 'xfrm') : null;
@@ -182,6 +261,19 @@ function parseShape(
   const prstGeom = spPr ? getChildByLocalName(spPr, 'prstGeom') : null;
   const prst = prstGeom ? getAttribute(prstGeom, 'prst') : null;
 
+  // Custom geometry (freeforms, traced maps, icons): keep the real outline.
+  const custGeom = spPr ? getChildByLocalName(spPr, 'custGeom') : null;
+  const ext = xfrm ? getChildByLocalName(xfrm, 'ext') : null;
+  const customPaths = custGeom
+    ? parseCustomGeometry(custGeom,
+        ext ? getAttributeAsNumber(ext, 'cx') : position.width * 12700,
+        ext ? getAttributeAsNumber(ext, 'cy') : position.height * 12700,
+        position.flipH, position.flipV)
+    : presetPaths(prst, prstGeom,
+        ext ? getAttributeAsNumber(ext, 'cx') : position.width * 12700,
+        ext ? getAttributeAsNumber(ext, 'cy') : position.height * 12700,
+        position.flipH, position.flipV);
+
   // Parse fill and stroke from slide's spPr (may be empty for placeholders)
   let fill = spPr ? parseFillFromSpPr(spPr, context) : undefined;
   let stroke = spPr ? parseStrokeFromSpPr(spPr, context) : undefined;
@@ -191,7 +283,12 @@ function parseShape(
   // a theme fill/line style. Without this, such shapes render invisible.
   const styleRefs = parseStyleRefs(shapeElement, context);
   if (!fill && styleRefs.fill) fill = styleRefs.fill;
-  if (!stroke && styleRefs.stroke) stroke = styleRefs.stroke;
+  // An explicit <a:ln><a:noFill/></a:ln> ("No line") overrides the theme lnRef.
+  if (!stroke && styleRefs.stroke && !hasExplicitNoLine(spPr)) stroke = styleRefs.stroke;
+  if (stroke && spPr) stroke = withLineEnds(stroke, spPr);
+  // A flipped shape's gradient flips with it (outlines are mirrored above).
+  if (fill && (position.flipH || position.flipV)) fill = mirrorFill(fill, !!position.flipH, !!position.flipV);
+  if (stroke?.gradient && (position.flipH || position.flipV)) stroke = { ...stroke, gradient: mirrorFill(stroke.gradient, !!position.flipH, !!position.flipV) };
 
   // A shape's <p:style> fontRef sets the default text color (e.g. white text on
   // a colored shape). Apply it when the runs don't specify their own color.
@@ -199,45 +296,60 @@ function parseShape(
     defaultTextStyle = { ...(defaultTextStyle || {}), color: styleRefs.fontColor };
   }
 
+  const effects = parseShapeEffects(spPr, shapeElement, context.theme);
+  const cornerAdj = parseCornerAdj(prstGeom, position.flipH, position.flipV);
+
   if (txBody) {
     const paragraphs = parseTxBody(txBody, context, defaultTextStyle);
     const hasVisibleShape = fill?.type !== 'none' || stroke !== undefined;
     const isTextBox = prst === 'rect' && !hasVisibleShape;
 
-    if (isTextBox || prst === null) {
+    const bodyProps = parseBodyProps(getChildByLocalName(txBody, 'bodyPr'));
+
+    if (isTextBox || (prst === null && !customPaths?.length)) {
       const textElement: PPTXTextElement = {
         type: 'text',
         ...position,
         name,
         paragraphs,
+        bodyProps,
         backgroundColor: fill?.type === 'solid' ? fill.color : undefined,
+        backgroundOpacity: fill?.type === 'solid' ? fill.opacity : undefined,
+        effects,
       };
       return textElement;
     } else {
-      const shapeType = mapPresetGeometry(prst || 'rect');
+      const shapeType = customPaths?.length ? 'custom' : mapPresetGeometry(prst || 'rect');
       const shapeResult: PPTXShapeElement = {
         type: 'shape',
         ...position,
         name,
         shapeType,
+        unknownPreset: !customPaths?.length && prst && !isKnownPreset(prst) ? prst : undefined,
         fill,
         stroke,
         text: paragraphs,
-        cornerRadius: parseCornerRadius(prstGeom),
+        bodyProps,
+        cornerAdj,
+        effects,
+        customPaths: customPaths?.length ? customPaths : undefined,
       };
       return shapeResult;
     }
   }
 
-  const shapeType = mapPresetGeometry(prst || 'rect');
+  const shapeType = customPaths?.length ? 'custom' : mapPresetGeometry(prst || 'rect');
   return {
     type: 'shape',
     ...position,
     name,
     shapeType,
+    unknownPreset: !customPaths?.length && prst && !isKnownPreset(prst) ? prst : undefined,
     fill,
     stroke,
-    cornerRadius: parseCornerRadius(prstGeom),
+    cornerAdj,
+    effects,
+    customPaths: customPaths?.length ? customPaths : undefined,
   };
 }
 
@@ -262,18 +374,6 @@ function resolveMasterPlaceholderStyle(
   return undefined;
 }
 
-/** Merge two text styles; defined keys in `over` win over `base`. */
-function mergeTextStyles(base?: TextStyleDef, over?: TextStyleDef): TextStyleDef | undefined {
-  if (!base) return over;
-  if (!over) return base;
-  const merged: TextStyleDef = { ...base };
-  if (over.fontSize !== undefined) merged.fontSize = over.fontSize;
-  if (over.fontWeight !== undefined) merged.fontWeight = over.fontWeight;
-  if (over.fontStyle !== undefined) merged.fontStyle = over.fontStyle;
-  if (over.fontFamily !== undefined) merged.fontFamily = over.fontFamily;
-  if (over.color !== undefined) merged.color = over.color;
-  return merged;
-}
 
 /**
  * Find a matching placeholder definition from the layout.
@@ -338,11 +438,7 @@ function parseFillFromSpPr(spPr: ParsedElement, context: ConversionContext): PPT
   const fillResult = parseFillProperties(spPr, context.theme?.colors);
   if (!fillResult) return undefined;
 
-  return {
-    type: fillResult.type,
-    color: fillResult.color,
-    opacity: fillResult.opacity,
-  };
+  return { ...fillResult };
 }
 
 /**
@@ -364,6 +460,8 @@ function parseStyleRefs(
     const color = parseColor(fontRef, context.theme?.colors);
     if (color) result.fontColor = color;
   }
+  // NOTE: fillRef/lnRef colors carry their own alpha modifiers (rare, but
+  // e.g. <a:schemeClr val="accent1"><a:alpha val="50000"/></a:schemeClr>).
 
   const fillRef = getChildByLocalName(style, 'fillRef');
   if (fillRef) {
@@ -372,7 +470,7 @@ function parseStyleRefs(
       result.fill = { type: 'none' };
     } else {
       const color = parseColor(fillRef, context.theme?.colors);
-      if (color) result.fill = { type: 'solid', color, opacity: 1 };
+      if (color) result.fill = { type: 'solid', color, opacity: parseColorAlpha(fillRef) };
     }
   }
 
@@ -387,12 +485,19 @@ function parseStyleRefs(
       if (color) {
         const idxNum = parseInt(idx ?? '', 10) || 1;
         // Theme line widths grow with idx (~0.5/1/1.5pt). Approximate.
-        result.stroke = { color, width: Math.max(0.75, idxNum * 0.75), opacity: 1, dashPattern: 'solid' };
+        result.stroke = { color, width: Math.max(0.75, idxNum * 0.75), opacity: parseColorAlpha(lnRef), dashPattern: 'solid' };
       }
     }
   }
 
   return result;
+}
+
+/** True when spPr says "no outline" explicitly (<a:ln><a:noFill/></a:ln>). */
+function hasExplicitNoLine(spPr: ParsedElement | null): boolean {
+  if (!spPr || typeof spPr !== 'object') return false;
+  const ln = getChildByLocalName(spPr, 'ln');
+  return !!ln && typeof ln === 'object' && getChildByLocalName(ln, 'noFill') !== null;
 }
 
 /**
@@ -406,36 +511,12 @@ function parseStrokeFromSpPr(spPr: ParsedElement, context: ConversionContext): P
   return {
     color: lineProps.color,
     width: lineProps.width,
-    opacity: 1,
-    dashPattern: 'solid',
+    opacity: lineProps.opacity,
+    dashPattern: lineProps.dash ? 'dash' : 'solid',
+    cap: lineProps.cap,
+    dash: lineProps.dash,
+    gradient: lineProps.gradient as PPTXFill | undefined,
   };
-}
-
-/**
- * Parse corner radius from preset geometry
- */
-function parseCornerRadius(prstGeom: ParsedElement | null): number | undefined {
-  if (!prstGeom) return undefined;
-
-  const avLst = getChildByLocalName(prstGeom, 'avLst');
-  if (!avLst) return undefined;
-
-  const gd = getChildByLocalName(avLst, 'gd');
-  if (!gd) return undefined;
-
-  const name = getAttribute(gd, 'name');
-  const fmla = getAttribute(gd, 'fmla');
-
-  if (name === 'adj' && fmla) {
-    const match = fmla.match(/val\s+(\d+)/);
-    if (match) {
-      // Convert from 100000ths to percentage then to pixels
-      const value = parseInt(match[1], 10);
-      return (value / 100000) * 50; // Rough approximation
-    }
-  }
-
-  return undefined;
 }
 
 /**
@@ -449,8 +530,20 @@ function parseTxBody(
   const paragraphs: PPTXParagraph[] = [];
   const pElements = getChildrenByLocalName(txBody, 'p');
 
+  // The shape's own <a:lstStyle> overrides the inherited (placeholder / fontRef)
+  // defaults per paragraph level. Text boxes from Keynote, Google Slides and many
+  // templates carry their alignment, size, weight, color and font only here.
+  const lstStyle = getChildByLocalName(txBody, 'lstStyle');
+  const levels = lstStyle ? parseListStyleLevels(lstStyle, context.theme) : [];
+
   for (const pElement of pElements) {
-    const paragraph = parseParagraph(pElement, context, defaultTextStyle);
+    const pPr = getChildByLocalName(pElement, 'pPr');
+    const lvl = pPr ? Math.min(8, Math.max(0, getAttributeAsNumber(pPr, 'lvl', 0))) : 0;
+    const style = mergeTextStyles(
+      context.presentationTextStyle?.[lvl],
+      mergeTextStyles(defaultTextStyle, levels[lvl]),
+    );
+    const paragraph = parseParagraph(pElement, context, style);
     if (paragraph.runs.length > 0 || paragraphs.length === 0) {
       paragraphs.push(paragraph);
     }
@@ -474,6 +567,7 @@ function parseParagraph(
   let bulletType: 'none' | 'bullet' | 'number' = 'none';
   let indentLevel = 0;
 
+  if (defaultTextStyle?.alignment) alignment = defaultTextStyle.alignment;
   if (pPr) {
     const algn = getAttribute(pPr, 'algn');
     if (algn) {
@@ -514,11 +608,25 @@ function parseParagraph(
     }
   }
 
+  // Line spacing: the paragraph's own lnSpc, else the list-style level's.
+  let { lineSpacing, lineSpacingPts } = pPr ? parseLineSpacing(pPr) : ({} as { lineSpacing?: number; lineSpacingPts?: number });
+  if (lineSpacing === undefined && lineSpacingPts === undefined) {
+    lineSpacing = defaultTextStyle?.lineSpacing;
+    lineSpacingPts = defaultTextStyle?.lineSpacingPts;
+  }
+  const firstSize = runs.find((r) => r.fontSize)?.fontSize;
+  const spaceBefore = pPr ? parseParagraphSpace(pPr, 'spcBef', firstSize) : undefined;
+  const spaceAfter = pPr ? parseParagraphSpace(pPr, 'spcAft', firstSize) : undefined;
+
   return {
     runs,
     alignment,
     bulletType,
     indentLevel,
+    lineSpacing,
+    lineSpacingPts,
+    spaceBefore,
+    spaceAfter,
   };
 }
 
@@ -559,26 +667,37 @@ function parseTextRun(
 
   let fontFamily: string | undefined;
   let fontSize: number | undefined;
-  let fontWeight: 'normal' | 'bold' = 'normal';
-  let fontStyle: 'normal' | 'italic' = 'normal';
+  let fontWeight: 'normal' | 'bold' | undefined;
+  let fontStyle: 'normal' | 'italic' | undefined;
   let textDecoration: 'none' | 'underline' | 'strikethrough' = 'none';
   let color: string | undefined;
+  let opacity: number | undefined;
+  let effects: PPTXTextRun['effects'];
+  let gradient: PPTXFill | undefined;
+  let letterSpacing: number | undefined;
+  let baseline: number | undefined;
+  let cap: 'all' | 'small' | undefined;
 
   if (rPr) {
+    const spc = getAttributeAsNumber(rPr, 'spc', 0);
+    if (spc) letterSpacing = spc / 100;
+    const bl = getAttributeAsNumber(rPr, 'baseline', 0);
+    if (bl) baseline = bl / 1000;
+    const capAttr = getAttribute(rPr, 'cap');
+    if (capAttr === 'all' || capAttr === 'small') cap = capAttr;
     const sz = getAttributeAsNumber(rPr, 'sz', 0);
     if (sz > 0) {
       fontSize = sz / 100;
     }
 
+    // Tri-state: absent inherits from the list style, "0" explicitly turns it off.
     const b = getAttribute(rPr, 'b');
-    if (b === '1' || b === 'true') {
-      fontWeight = 'bold';
-    }
+    if (b === '1' || b === 'true') fontWeight = 'bold';
+    else if (b === '0' || b === 'false') fontWeight = 'normal';
 
     const i = getAttribute(rPr, 'i');
-    if (i === '1' || i === 'true') {
-      fontStyle = 'italic';
-    }
+    if (i === '1' || i === 'true') fontStyle = 'italic';
+    else if (i === '0' || i === 'false') fontStyle = 'normal';
 
     const u = getAttribute(rPr, 'u');
     if (u && u !== 'none') {
@@ -604,27 +723,72 @@ function parseTextRun(
     const solidFill = getChildByLocalName(rPr, 'solidFill');
     if (solidFill) {
       color = parseColor(solidFill, context.theme?.colors);
+      const a = parseColorAlpha(solidFill);
+      if (a < 1) opacity = a;
+    } else {
+      const gradFill = getChildByLocalName(rPr, 'gradFill');
+      const g = gradFill ? parseGradientFill(gradFill, context.theme?.colors) : undefined;
+      if (g) gradient = g as PPTXFill;
     }
+    effects = parseRunEffects(rPr, context.theme);
   }
 
   // Apply inherited defaults from layout/master for properties not set on the run
   if (defaultTextStyle) {
     if (!fontSize && defaultTextStyle.fontSize) fontSize = defaultTextStyle.fontSize;
-    if (fontWeight === 'normal' && defaultTextStyle.fontWeight) fontWeight = defaultTextStyle.fontWeight;
-    if (fontStyle === 'normal' && defaultTextStyle.fontStyle) fontStyle = defaultTextStyle.fontStyle;
+    if (!fontWeight && defaultTextStyle.fontWeight) fontWeight = defaultTextStyle.fontWeight;
+    if (!fontStyle && defaultTextStyle.fontStyle) fontStyle = defaultTextStyle.fontStyle;
     if (!fontFamily && defaultTextStyle.fontFamily) fontFamily = defaultTextStyle.fontFamily;
-    if (!color && defaultTextStyle.color) color = defaultTextStyle.color;
+    if (!color && !gradient) {
+      if (defaultTextStyle.gradient) gradient = defaultTextStyle.gradient;
+      else if (defaultTextStyle.color) color = defaultTextStyle.color;
+    }
   }
+  // Nothing in the chain named a font: PowerPoint falls back to the theme's body font.
+  if (!fontFamily && context.theme?.fonts?.minorFont) fontFamily = context.theme.fonts.minorFont;
 
   return {
     text,
     fontFamily,
     fontSize,
-    fontWeight,
-    fontStyle,
+    fontWeight: fontWeight ?? 'normal',
+    fontStyle: fontStyle ?? 'normal',
     textDecoration,
     color,
+    opacity,
+    effects,
+    gradient,
+    letterSpacing,
+    baseline,
+    cap,
   };
+}
+
+/**
+ * <a:bodyPr>: wrap mode, insets, vertical anchor and normAutofit shrink.
+ * Absent attributes take PowerPoint's defaults (square wrap, 0.1"/0.05" insets, top).
+ */
+export function parseBodyProps(bodyPr: ParsedElement | null | undefined): PPTXBodyProps {
+  const ins = (name: string, def: number) => {
+    const v = bodyPr ? getAttribute(bodyPr, name) : null;
+    return emuToPixels(v !== null && v !== undefined && v !== '' ? Number(v) : def);
+  };
+  const props: PPTXBodyProps = {
+    wrap: !bodyPr || getAttribute(bodyPr, 'wrap') !== 'none',
+    insets: { l: ins('lIns', 91440), t: ins('tIns', 45720), r: ins('rIns', 91440), b: ins('bIns', 45720) },
+    anchor: 'top',
+  };
+  const anchor = bodyPr ? getAttribute(bodyPr, 'anchor') : null;
+  if (anchor === 'ctr') props.anchor = 'middle';
+  else if (anchor === 'b') props.anchor = 'bottom';
+  const norm = bodyPr ? getChildByLocalName(bodyPr, 'normAutofit') : null;
+  if (norm) {
+    const fs = getAttributeAsNumber(norm, 'fontScale', 100000) / 100000;
+    const red = getAttributeAsNumber(norm, 'lnSpcReduction', 0) / 100000;
+    if (fs > 0 && fs < 1) props.fontScale = fs;
+    if (red > 0) props.lineSpacingReduction = red;
+  }
+  return props;
 }
 
 /**
@@ -675,8 +839,9 @@ function parsePicture(
   const blip = getChildByLocalName(blipFill, 'blip');
   if (!blip) return null;
 
-  // Get relationship ID
-  const rEmbed = getAttribute(blip, 'embed', 'r');
+  // Get relationship ID. SVG pictures may carry only an <asvg:svgBlip> (no
+  // PNG fallback): use the SVG then.
+  const rEmbed = getAttribute(blip, 'embed', 'r') || svgBlipEmbed(blip);
   if (!rEmbed) return null;
 
   // Get image data from context
@@ -690,12 +855,38 @@ function parsePicture(
   const ext = imagePath.split('.').pop()?.toLowerCase() || 'png';
   const mimeType = getMimeType(ext);
 
+  // Picture transparency: <a:blip><a:alphaModFix amt="60000"/></a:blip>
+  const alphaModFix = getChildByLocalName(blip, 'alphaModFix');
+  const opacity = alphaModFix !== null ? getAttributeAsNumber(alphaModFix, 'amt', 100000) / 100000 : undefined;
+
+  // Picture frame geometry (rounded corners / ellipse crop) and effects.
+  const prstGeom = getChildByLocalName(spPr, 'prstGeom');
+  const prst = prstGeom ? getAttribute(prstGeom, 'prst') : null;
+
+  // A video is a picture (its poster frame) that also points at a media file:
+  // <p:nvPr><a:videoFile r:link/> … <p14:media r:embed/></p:nvPr>.
+  const nvPr = nvPicPr ? getChildByLocalName(nvPicPr, 'nvPr') : null;
+  const videoFile = nvPr ? getChildByLocalName(nvPr, 'videoFile') : null;
+  let video: PPTXImageElement['video'];
+  if (nvPr && videoFile) {
+    const media = getElementByLocalName(nvPr, 'media');
+    const rid = (media && getAttribute(media, 'embed', 'r')) || getAttribute(videoFile, 'link', 'r');
+    const videoPath = rid ? context.relationships.get(rid) : undefined;
+    video = { fileName: videoPath?.split('/').pop(), data: videoPath ? context.mediaFiles.get(videoPath) : undefined };
+  }
+
   return {
     type: 'image',
     ...position,
     name,
     imageData,
     mimeType,
+    video,
+    crop: parseBlipCrop(blipFill),
+    opacity: opacity !== undefined && opacity < 1 ? Math.max(0, opacity) : undefined,
+    cornerAdj: prst && ROUNDED_RECT_PRESETS.has(prst) ? parseCornerAdj(prstGeom) : undefined,
+    ellipse: prst === 'ellipse' || undefined,
+    effects: parseShapeEffects(spPr, picElement, context.theme),
   };
 }
 
@@ -734,7 +925,11 @@ function parseGraphicFrame(
   // Check for table
   const tbl = getElementByLocalName(frameElement, 'tbl');
   if (tbl) {
-    return parseTable(tbl, position, context);
+    const table = parseTable(tbl, position, context);
+    const nv = getChildByLocalName(frameElement, 'nvGraphicFramePr');
+    const nvName = nv ? getChildByLocalName(nv, 'cNvPr') : null;
+    table.name = (nvName && getAttribute(nvName, 'name')) || undefined;
+    return table;
   }
 
   // Check for chart
@@ -759,7 +954,60 @@ function parseGraphicFrame(
     } as PPTXShapeElement;
   }
 
+  // SmartArt: <dgm:relIds> names the diagram's parts.
+  const relIds = getElementByLocalName(frameElement, 'relIds');
+  if (relIds) {
+    const nv = getChildByLocalName(frameElement, 'nvGraphicFramePr');
+    const cNvPr = nv ? getChildByLocalName(nv, 'cNvPr') : null;
+    return parseSmartArt(relIds, position, context, (cNvPr && getAttribute(cNvPr, 'name')) || undefined);
+  }
+
   return null;
+}
+
+/**
+ * SmartArt. A diagram is stored as data plus layout rules, which only
+ * PowerPoint can run; but PowerPoint also saves what it drew, as ordinary
+ * shapes in the frame's own coordinates (ppt/diagrams/drawingN.xml). Import
+ * that drawing as a group of editable shapes.
+ */
+function parseSmartArt(
+  relIds: ParsedElement,
+  position: { x: number; y: number; width: number; height: number },
+  context: ConversionContext,
+  name: string | undefined,
+): PPTXGroupElement | PPTXShapeElement {
+  const placeholder = (): PPTXShapeElement => ({
+    type: 'shape',
+    ...position,
+    name,
+    shapeType: 'rect',
+    unknownPreset: 'SmartArt without a saved drawing',
+    fill: { type: 'solid', color: '#E0E0E0' },
+    text: [{ runs: [{ text: '[SmartArt]' }], alignment: 'center' }],
+  } as PPTXShapeElement);
+
+  const dataRel = getAttribute(relIds, 'dm', 'r');
+  const dataPath = dataRel ? context.relationships.get(dataRel) : undefined;
+  if (!dataPath || !context.diagrams) return placeholder();
+  // The data part names its drawing: <dsp:dataModelExt relId="rId6">, a relationship of the slide.
+  const dataXml = context.diagrams.get(dataPath)?.xml || '';
+  const ext = /dataModelExt\b[^>]*\brelId="([^"]+)"/.exec(dataXml);
+  const drawingPath = (ext && context.relationships.get(ext[1])) || dataPath.replace(/data(\d+\.xml)$/, 'drawing$1');
+  const drawing = context.diagrams.get(drawingPath);
+  const spTree = drawing ? getElementByLocalName(parseXML(drawing.xml), 'spTree') : null;
+  if (!drawing || !spTree) return placeholder();
+
+  // Shapes of the drawing are ordinary shapes with no slide layout behind them.
+  const inner: ConversionContext = { ...context, relationships: drawing.rels || new Map(), layout: undefined, master: undefined };
+  const children: PPTXElement[] = [];
+  for (const { name: childName, element } of getChildren(spTree)) {
+    const parsed = parseElement(childName, element, inner);
+    if (parsed) children.push(parsed);
+  }
+  if (!children.length) return placeholder();
+  for (const child of children) applyAffineToElement(child, { ox: position.x, oy: position.y, cx: 0, cy: 0, sx: 1, sy: 1 });
+  return { type: 'group', ...position, name: name || 'SmartArt', children } as PPTXGroupElement;
 }
 
 /**
@@ -783,12 +1031,34 @@ function parseTable(
     }
   }
 
-  // Parse rows
+  // The table style paints most of a table: header fill, bands, borders, header text.
+  const tblPr = getChildByLocalName(tblElement, 'tblPr');
+  const flags = parseTableFlags(tblPr);
+  const styleIdEl = tblPr ? getChildByLocalName(tblPr, 'tableStyleId') : null;
+  const styleId = styleIdEl !== null ? getTextContent(styleIdEl).trim() : '';
+  const style = styleId ? context.tableStyles?.get(styleId) : undefined;
+
   const trElements = getChildrenByLocalName(tblElement, 'tr');
-  for (const tr of trElements) {
-    const row = parseTableRow(tr, context);
-    rows.push(row);
-  }
+  const colCount = columnWidths.length || getChildrenByLocalName(trElements[0] || {}, 'tc').length;
+  trElements.forEach((tr, rowIndex) => {
+    const cells: PPTXTableCell[] = [];
+    const height = emuToPixels(getAttributeAsNumber(tr, 'h', 0));
+    let col = 0;
+    for (const tc of getChildrenByLocalName(tr, 'tc')) {
+      const look = styleCell(style, flags, rowIndex, col, trElements.length, colCount, context.theme?.colors);
+      const cell = parseTableCell(tc, context, look);
+      // A merged cell ends where its last column / row ends: take that edge's style.
+      const spanC = cell.colSpan || 1, spanR = cell.rowSpan || 1;
+      if (spanC > 1 || spanR > 1) {
+        const far = styleCell(style, flags, rowIndex + spanR - 1, col + spanC - 1, trElements.length, colCount, context.theme?.colors);
+        if (spanC > 1 && cell.borderRight === undefined && far.right) cell.borderRight = far.right;
+        if (spanR > 1 && cell.borderBottom === undefined && far.bottom) cell.borderBottom = far.bottom;
+      }
+      cells.push(cell);
+      col += 1;
+    }
+    rows.push({ height, cells });
+  });
 
   return {
     type: 'table',
@@ -799,51 +1069,42 @@ function parseTable(
 }
 
 /**
- * Parse table row
+ * Parse table cell: the table style's look for this cell, overridden by what
+ * the cell's own <a:tcPr> sets.
  */
-function parseTableRow(trElement: ParsedElement, context: ConversionContext): PPTXTableRow {
-  const cells: PPTXTableCell[] = [];
-  const height = emuToPixels(getAttributeAsNumber(trElement, 'h', 0));
-
-  const tcElements = getChildrenByLocalName(trElement, 'tc');
-  for (const tc of tcElements) {
-    const cell = parseTableCell(tc, context);
-    cells.push(cell);
-  }
-
-  return { height, cells };
-}
-
-/**
- * Parse table cell
- */
-function parseTableCell(tcElement: ParsedElement, context: ConversionContext): PPTXTableCell {
+function parseTableCell(tcElement: ParsedElement, context: ConversionContext, look: CellLook): PPTXTableCell {
   const content: PPTXParagraph[] = [];
+  const colors = context.theme?.colors;
 
-  // Parse cell text content
   const txBody = getChildByLocalName(tcElement, 'txBody');
-  if (txBody) {
-    const paragraphs = parseTxBody(txBody, context);
-    content.push(...paragraphs);
-  }
+  if (txBody) content.push(...parseTxBody(txBody, context, look.text));
 
-  // Parse cell properties
   const tcPr = getChildByLocalName(tcElement, 'tcPr');
-  let backgroundColor: string | undefined;
+  let fill = look.fill;
+  let top = look.top, right = look.right, bottom = look.bottom, left = look.left;
   let verticalAlign: 'top' | 'middle' | 'bottom' = 'top';
+  // PowerPoint's default cell margins: 0.1" left/right, 0.05" top/bottom.
+  const padding = { top: 3.6, right: 7.2, bottom: 3.6, left: 7.2 };
 
   if (tcPr) {
-    // Background color
-    const solidFill = getChildByLocalName(tcPr, 'solidFill');
-    backgroundColor = parseColor(solidFill, context.theme?.colors);
+    const own = fillOf(tcPr, colors);
+    if (own !== undefined) fill = own;
+    const side = (name: string, current: PPTXStroke | null | undefined) => {
+      const ln = getChildByLocalName(tcPr, name);
+      if (ln === null) return current;
+      const stroke = strokeOf(ln, colors);
+      return stroke === undefined ? current : stroke;
+    };
+    left = side('lnL', left); right = side('lnR', right); top = side('lnT', top); bottom = side('lnB', bottom);
 
-    // Vertical alignment
     const anchor = getAttribute(tcPr, 'anchor');
-    if (anchor === 'ctr') {
-      verticalAlign = 'middle';
-    } else if (anchor === 'b') {
-      verticalAlign = 'bottom';
-    }
+    if (anchor === 'ctr') verticalAlign = 'middle';
+    else if (anchor === 'b') verticalAlign = 'bottom';
+
+    padding.left = emuToPixels(getAttributeAsNumber(tcPr, 'marL', 91440));
+    padding.right = emuToPixels(getAttributeAsNumber(tcPr, 'marR', 91440));
+    padding.top = emuToPixels(getAttributeAsNumber(tcPr, 'marT', 45720));
+    padding.bottom = emuToPixels(getAttributeAsNumber(tcPr, 'marB', 45720));
   }
 
   // Get span / merge info
@@ -858,7 +1119,13 @@ function parseTableCell(tcElement: ParsedElement, context: ConversionContext): P
     colSpan: gridSpan > 1 ? gridSpan : undefined,
     hMerge: hMerge || undefined,
     vMerge: vMerge || undefined,
-    backgroundColor,
+    backgroundColor: fill ? fill.color : undefined,
+    backgroundOpacity: fill && fill.opacity < 1 ? fill.opacity : undefined,
+    borderTop: top || undefined,
+    borderRight: right || undefined,
+    borderBottom: bottom || undefined,
+    borderLeft: left || undefined,
+    padding,
     verticalAlign,
   };
 }
@@ -909,12 +1176,18 @@ function parseGroup(
   for (const child of children) {
     applyAffineToElement(child, affine);
   }
+  // A flipped group mirrors its whole content inside its box (before the
+  // group's own rotation, which the converter applies about the box centre).
+  if (position.flipH || position.flipV) {
+    for (const child of children) mirrorElement(child, position, !!position.flipH, !!position.flipV);
+  }
 
   return {
     type: 'group',
     ...position,
     name,
     children,
+    effects: parseShapeEffects(grpSpPr, null, context.theme),
   };
 }
 
@@ -948,28 +1221,17 @@ function applyAffineToElement(el: PPTXElement, a: GroupAffine): void {
   e.width = e.width * a.sx;
   e.height = e.height * a.sy;
 
-  // Scale text and stroke metrics with the group so they stay proportional.
-  const fontScale = Math.sqrt(Math.abs(a.sx * a.sy)) || 1;
-  if (Math.abs(fontScale - 1) > 0.001) {
-    scaleTextFontSizes(e.paragraphs, fontScale);
-    scaleTextFontSizes(e.text, fontScale);
-    if (e.stroke && typeof e.stroke.width === 'number') e.stroke.width *= fontScale;
-    if (typeof e.cornerRadius === 'number') e.cornerRadius *= fontScale;
-  }
+  // PowerPoint scales a group's geometry, not its type: font sizes, line widths
+  // and shadow sizes stay as written (checked against PowerPoint's own export —
+  // e.g. a 50pt title inside a group scaled to 0.7 still renders at 50pt).
+  // Corner radii are geometry (a fraction of the shape's size), so they follow.
+  const geomScale = Math.sqrt(Math.abs(a.sx * a.sy)) || 1;
+  if (Math.abs(geomScale - 1) > 0.001 && typeof e.cornerRadius === 'number') e.cornerRadius *= geomScale;
 
   // Recurse: descendants are expressed in this same child space and already had
   // their own (inner) group transform applied, so the outer affine composes.
   if (Array.isArray(e.children)) {
     for (const child of e.children) applyAffineToElement(child, a);
-  }
-}
-
-function scaleTextFontSizes(paragraphs: PPTXParagraph[] | undefined, scale: number): void {
-  if (!Array.isArray(paragraphs)) return;
-  for (const p of paragraphs) {
-    for (const run of p.runs) {
-      if (typeof run.fontSize === 'number') run.fontSize *= scale;
-    }
   }
 }
 
@@ -989,25 +1251,142 @@ function parseConnector(
   const position = parseTransform(xfrm);
   if (!position) return null;
 
-  const stroke = parseStrokeFromSpPr(spPr, context);
+  const parsedStroke = parseStrokeFromSpPr(spPr, context);
+  const stroke = withLineEnds(parsedStroke || { color: '#000000', width: 1 }, spPr);
+
+  // Elbow connectors keep their bends; straight ones stay a line.
+  const prstGeom = getChildByLocalName(spPr, 'prstGeom');
+  const prst = prstGeom ? getAttribute(prstGeom, 'prst') : null;
+  const ext = getChildByLocalName(xfrm, 'ext');
+  const bent = prst && (prst.startsWith('bentConnector') || prst.startsWith('curvedConnector'))
+    ? presetPaths(prst, prstGeom,
+        ext ? getAttributeAsNumber(ext, 'cx') : position.width * 12700,
+        ext ? getAttributeAsNumber(ext, 'cy') : position.height * 12700,
+        position.flipH, position.flipV)
+    : undefined;
+
+  const nv = getChildByLocalName(cxnElement, 'nvCxnSpPr');
+  const cNvPr = nv ? getChildByLocalName(nv, 'cNvPr') : null;
 
   return {
     type: 'shape',
     ...position,
-    shapeType: 'line',
+    name: (cNvPr && getAttribute(cNvPr, 'name')) || undefined,
+    shapeType: bent ? 'custom' : 'line',
     fill: { type: 'none' },
-    stroke: stroke || { color: '#000000', width: 1 },
+    stroke,
+    customPaths: bent,
+    effects: parseShapeEffects(spPr, cxnElement, context.theme),
   };
+}
+
+/** r:embed of an <asvg:svgBlip> inside a blip's extension list. */
+function svgBlipEmbed(blip: ParsedElement): string | null {
+  const extLst = getChildByLocalName(blip, 'extLst');
+  if (!extLst) return null;
+  for (const ext of getChildrenByLocalName(extLst, 'ext')) {
+    const svg = getChildByLocalName(ext, 'svgBlip');
+    if (svg) return getAttribute(svg, 'embed', 'r');
+  }
+  return null;
+}
+
+/** Arrowheads / end markers of a line (<a:ln><a:headEnd/><a:tailEnd/>). */
+function withLineEnds(stroke: PPTXStroke, spPr: ParsedElement): PPTXStroke {
+  const ln = getChildByLocalName(spPr, 'ln');
+  if (!ln) return stroke;
+  const end = (tag: string) => {
+    const el = getChildByLocalName(ln, tag);
+    const type = el ? getAttribute(el, 'type') : null;
+    return type && type !== 'none' ? (type as PPTXLineEnd) : undefined;
+  };
+  const headEnd = end('headEnd');
+  const tailEnd = end('tailEnd');
+  return headEnd || tailEnd ? { ...stroke, headEnd, tailEnd } : stroke;
+}
+
+/** Mirror a gradient fill (linear angle, radial centre) with its shape. */
+function mirrorFill(fill: PPTXFill, fh: boolean, fv: boolean): PPTXFill {
+  if (fill.type !== 'gradient') return fill;
+  const out = { ...fill };
+  if (out.gradientAngle !== undefined) {
+    let a = out.gradientAngle;
+    if (fh) a = 180 - a;
+    if (fv) a = -a;
+    out.gradientAngle = ((a % 360) + 360) % 360;
+  }
+  if (out.gradientCenter) {
+    out.gradientCenter = {
+      x: fh ? 1 - out.gradientCenter.x : out.gradientCenter.x,
+      y: fv ? 1 - out.gradientCenter.y : out.gradientCenter.y,
+    };
+  }
+  return out;
+}
+
+/** Mirror box-fraction paths in place. */
+function mirrorPaths(paths: CustomPath[], fh: boolean, fv: boolean): void {
+  for (const p of paths) {
+    for (const o of p.ops) {
+      for (let i = 0; i < o.pts.length; i += 2) {
+        if (fh) o.pts[i] = 1 - o.pts[i];
+        if (fv) o.pts[i + 1] = 1 - o.pts[i + 1];
+      }
+    }
+  }
+}
+
+/**
+ * Mirror an element (and its descendants) inside a flipped group's box.
+ * Positions mirror; rotations change sign once per mirrored axis; geometry
+ * mirrors (baked outlines directly, lines and pictures through their flip
+ * flags, rounded corners by swapping). Text stays readable, as in PowerPoint.
+ */
+function mirrorElement(
+  el: PPTXElement,
+  box: { x: number; y: number; width: number; height: number },
+  fh: boolean,
+  fv: boolean,
+): void {
+  const e = el as any;
+  if (fh) e.x = 2 * box.x + box.width - e.x - e.width;
+  if (fv) e.y = 2 * box.y + box.height - e.y - e.height;
+  if (e.rotation) {
+    if (fh) e.rotation = -e.rotation;
+    if (fv) e.rotation = -e.rotation;
+  }
+  if (e.type === 'group') {
+    for (const child of e.children || []) mirrorElement(child, box, fh, fv);
+    return;
+  }
+  if (e.type === 'shape' && e.fill) e.fill = mirrorFill(e.fill, fh, fv);
+  if (e.type === 'shape' && e.stroke?.gradient) e.stroke = { ...e.stroke, gradient: mirrorFill(e.stroke.gradient, fh, fv) };
+  if (e.customPaths) mirrorPaths(e.customPaths, fh, fv);
+  else if (e.type === 'image' || (e.type === 'shape' && (e.shapeType === 'line' || e.shapeType === 'connector'))) {
+    if (fh) e.flipH = !e.flipH || undefined;
+    if (fv) e.flipV = !e.flipV || undefined;
+  }
+  // Pictures mirror as a whole in the converter; other shapes swap corners.
+  if (e.cornerAdj && e.type !== 'image') {
+    let c = e.cornerAdj;
+    if (fh) c = { ...c, topLeft: c.topRight, topRight: c.topLeft, bottomRight: c.bottomLeft, bottomLeft: c.bottomRight };
+    if (fv) c = { ...c, topLeft: c.bottomLeft, topRight: c.bottomRight, bottomRight: c.topRight, bottomLeft: c.topLeft };
+    e.cornerAdj = c;
+  }
 }
 
 /**
  * Map PowerPoint preset geometry to shape type
  */
-function mapPresetGeometry(prst: string): PPTXShapeType {
-  const mapping: Record<string, PPTXShapeType> = {
+const PRESET_TYPES: Record<string, PPTXShapeType> = {
     rect: 'rect',
     roundRect: 'roundRect',
+    round1Rect: 'roundRect',
+    round2SameRect: 'roundRect',
+    round2DiagRect: 'roundRect',
     ellipse: 'ellipse',
+    flowChartConnector: 'ellipse',
+    flowChartProcess: 'rect',
     triangle: 'triangle',
     rtTriangle: 'triangle',
     diamond: 'diamond',
@@ -1036,7 +1415,13 @@ function mapPresetGeometry(prst: string): PPTXShapeType {
     curvedConnector3: 'connector',
     curvedConnector4: 'connector',
     curvedConnector5: 'connector',
-  };
+};
 
-  return mapping[prst] || 'rect';
+function mapPresetGeometry(prst: string): PPTXShapeType {
+  return PRESET_TYPES[prst] || 'rect';
+}
+
+/** Presets drawn as themselves; anything else falls back to a rectangle. */
+function isKnownPreset(prst: string): boolean {
+  return Object.prototype.hasOwnProperty.call(PRESET_TYPES, prst);
 }

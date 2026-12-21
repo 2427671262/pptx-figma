@@ -1,429 +1,290 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PPTX ⇄ Figma</title>
   <style>
+    /* Follows Figma's own light/dark theme (themeColors: true), with fallbacks. */
     :root {
-      --bg-primary: #1a1a2e;
-      --bg-secondary: #16213e;
-      --bg-accent: #0f3460;
-      --text-primary: #eaeaea;
-      --text-secondary: #a0a0a0;
-      --accent: #ED6C47;
-      --accent-hover: #FF8F6B;
-      --error: #e94560;
-      --success: #00d9a5;
-      --border: #2a2a4a;
+      --bg: var(--figma-color-bg, #ffffff);
+      --bg-2: var(--figma-color-bg-secondary, #f5f5f5);
+      --bg-hover: var(--figma-color-bg-hover, #f0f0f0);
+      --text: var(--figma-color-text, #1e1e1e);
+      --text-2: var(--figma-color-text-secondary, #6b6b6b);
+      --text-3: var(--figma-color-text-tertiary, #9a9a9a);
+      --border: var(--figma-color-border, #e6e6e6);
+      --brand: #e8603c;
+      --brand-hover: #d4532f;
+      --brand-soft: color-mix(in srgb, #e8603c 12%, transparent);
+      --ok: var(--figma-color-text-success, #14ae5c);
+      --ok-soft: color-mix(in srgb, #14ae5c 10%, transparent);
+      --warn: var(--figma-color-text-warning, #b86200);
+      --err: var(--figma-color-text-danger, #e03e1a);
+      --err-soft: color-mix(in srgb, #e03e1a 10%, transparent);
+      --radius: 8px;
     }
-    
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-    
-    html {
-      height: 100%;
-      overflow-y: scroll;
-    }
-    
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; }
     body {
-      font-family: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      background: linear-gradient(145deg, var(--bg-primary) 0%, var(--bg-secondary) 100%);
-      color: var(--text-primary);
-      min-height: 100%;
-      padding: 24px;
-      padding-bottom: 40px;
-    }
-    
-    /* Force scrollbar to always be visible */
-    ::-webkit-scrollbar {
-      width: 10px;
-      background: var(--bg-secondary);
-    }
-    
-    ::-webkit-scrollbar-track {
-      background: var(--bg-secondary);
-    }
-    
-    ::-webkit-scrollbar-thumb {
-      background: var(--text-secondary);
-      border-radius: 5px;
-      border: 2px solid var(--bg-secondary);
-    }
-    
-    ::-webkit-scrollbar-thumb:hover {
-      background: var(--text-primary);
-    }
-    
-    .container {
-      max-width: 400px;
-      margin: 0 auto;
-    }
-    
-    .header {
-      text-align: center;
-      margin-bottom: 32px;
-    }
-    
-    .header h1 {
-      font-size: 24px;
-      font-weight: 600;
-      letter-spacing: -0.5px;
-      background: linear-gradient(135deg, var(--text-primary) 0%, var(--accent) 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-      margin-bottom: 8px;
-    }
-    
-    .header p {
-      font-size: 13px;
-      color: var(--text-secondary);
-    }
-    
-    .drop-zone {
-      border: 2px dashed var(--border);
-      border-radius: 16px;
-      padding: 48px 24px;
-      text-align: center;
-      cursor: pointer;
-      transition: all 0.3s ease;
-      background: rgba(255, 255, 255, 0.02);
-      position: relative;
-      overflow: hidden;
-    }
-    
-    .drop-zone::before {
-      content: '';
-      position: absolute;
-      inset: 0;
-      background: radial-gradient(circle at center, var(--accent) 0%, transparent 70%);
-      opacity: 0;
-      transition: opacity 0.3s ease;
-    }
-    
-    .drop-zone:hover,
-    .drop-zone.drag-over {
-      border-color: var(--accent);
-      background: rgba(237, 108, 71, 0.05);
-    }
-    
-    .drop-zone:hover::before,
-    .drop-zone.drag-over::before {
-      opacity: 0.1;
-    }
-    
-    .drop-zone-icon {
-      width: 64px;
-      height: 64px;
-      margin: 0 auto 16px;
-      position: relative;
-      z-index: 1;
-    }
-    
-    .drop-zone-icon svg {
-      width: 100%;
-      height: 100%;
-    }
-    
-    .drop-zone-text {
-      font-size: 15px;
-      color: var(--text-primary);
-      margin-bottom: 8px;
-      position: relative;
-      z-index: 1;
-    }
-    
-    .drop-zone-hint {
-      font-size: 12px;
-      color: var(--text-secondary);
-      position: relative;
-      z-index: 1;
-    }
-    
-    .file-input {
-      display: none;
-    }
-    
-    .file-info {
-      margin-top: 24px;
-      padding: 16px;
-      background: var(--bg-accent);
-      border-radius: 12px;
-      display: none;
-    }
-    
-    .file-info.visible {
-      display: block;
-      animation: slideIn 0.3s ease;
-    }
-    
-    @keyframes slideIn {
-      from {
-        opacity: 0;
-        transform: translateY(-10px);
-      }
-      to {
-        opacity: 1;
-        transform: translateY(0);
-      }
-    }
-    
-    .file-name {
-      font-size: 14px;
-      font-weight: 500;
-      color: var(--text-primary);
-      margin-bottom: 4px;
-      word-break: break-all;
-    }
-    
-    .file-size {
-      font-size: 12px;
-      color: var(--text-secondary);
-    }
-    
-    .import-btn {
-      width: 100%;
-      margin-top: 24px;
-      padding: 14px 24px;
-      background: linear-gradient(135deg, #C43E1C 0%, #ED6C47 60%, #FF8F6B 100%);
-      border: none;
-      border-radius: 12px;
-      color: white;
-      font-size: 15px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.3s ease;
-      display: none;
-      position: relative;
-      overflow: hidden;
-    }
-    
-    .import-btn.visible {
-      display: block;
-    }
-    
-    .import-btn:hover:not(:disabled) {
-      transform: translateY(-2px);
-      box-shadow: 0 8px 24px rgba(237, 108, 71, 0.45);
-    }
-    
-    .import-btn:active:not(:disabled) {
-      transform: translateY(0);
-    }
-    
-    .import-btn:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-    }
-    
-    .progress {
-      margin-top: 24px;
-      display: none;
-    }
-    
-    .progress.visible {
-      display: block;
-    }
-    
-    .progress-bar {
-      height: 6px;
-      background: var(--bg-accent);
-      border-radius: 3px;
-      overflow: hidden;
-    }
-    
-    .progress-fill {
-      height: 100%;
-      background: linear-gradient(90deg, #C43E1C 0%, #ED6C47 50%, #FF8F6B 100%);
-      border-radius: 3px;
-      transition: width 0.3s ease;
-      width: 0%;
-    }
-    
-    .progress-text {
-      margin-top: 12px;
-      font-size: 13px;
-      color: var(--text-secondary);
-      text-align: center;
-    }
-    
-    .status {
-      margin-top: 24px;
-      padding: 16px;
-      border-radius: 12px;
-      font-size: 13px;
-      display: none;
-    }
-    
-    .status.visible {
-      display: block;
-    }
-    
-    .status.success {
-      background: rgba(0, 217, 165, 0.1);
-      border: 1px solid rgba(0, 217, 165, 0.3);
-      color: var(--success);
-    }
-    
-    .status.error {
-      background: rgba(233, 69, 96, 0.1);
-      border: 1px solid rgba(233, 69, 96, 0.3);
-      color: var(--error);
-    }
-    
-    .options {
-      margin-top: 24px;
-      padding: 16px;
-      background: rgba(255, 255, 255, 0.02);
-      border-radius: 12px;
-      border: 1px solid var(--border);
-    }
-    
-    .options-title {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-secondary);
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 12px;
-    }
-    
-    .option-item {
+      font: 12px/1.45 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      background: var(--bg);
+      color: var(--text);
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 0;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
     }
+    button { font: inherit; color: inherit; cursor: pointer; border: none; background: none; }
+    button:disabled { cursor: default; }
+    ::-webkit-scrollbar { width: 8px; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
 
-    .option-sub {
-      padding-left: 16px;
+    /* Header */
+    .header {
+      display: flex; align-items: center; gap: 10px;
+      padding: 14px 16px 10px;
     }
+    .logo {
+      width: 28px; height: 28px; border-radius: 7px; flex: none;
+      background: linear-gradient(135deg, #f0805e, #d4532f);
+      display: grid; place-items: center; color: #fff;
+    }
+    .title { font-size: 13px; font-weight: 600; letter-spacing: -0.1px; }
+    .subtitle { color: var(--text-2); font-size: 11px; }
+    .lang {
+      margin-left: auto; flex: none;
+      height: 24px; min-width: 40px; padding: 0 9px;
+      border: 1px solid var(--border); border-radius: 12px;
+      font-size: 11px; font-weight: 600; color: var(--text-2);
+    }
+    .lang:hover { background: var(--bg-hover); color: var(--text); }
 
-    .option-item.is-disabled {
-      opacity: 0.4;
-      pointer-events: none;
+    /* Tabs */
+    .tabs {
+      display: flex; gap: 2px; margin: 0 16px; padding: 2px;
+      background: var(--bg-2); border-radius: var(--radius);
     }
-    
-    .option-label {
-      font-size: 13px;
-      color: var(--text-primary);
+    .tab {
+      flex: 1; height: 28px; border-radius: 6px;
+      font-weight: 500; color: var(--text-2);
     }
-    
-    .toggle {
-      position: relative;
-      width: 40px;
-      height: 22px;
+    .tab[aria-selected="true"] { background: var(--bg); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+
+    /* Panels */
+    .panel { display: none; flex: 1; flex-direction: column; min-height: 0; }
+    .panel.active { display: flex; }
+    .scroll { flex: 1; overflow-y: auto; padding: 14px 16px 8px; display: flex; flex-direction: column; gap: 12px; }
+    .scroll > * { flex: none; }
+    .footer { padding: 10px 16px 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+
+    /* Drop zone / file */
+    .drop {
+      border: 1.5px dashed var(--border); border-radius: 10px;
+      padding: 22px 16px; text-align: center; cursor: pointer;
+      transition: border-color .15s, background .15s;
     }
-    
-    .toggle input {
-      opacity: 0;
-      width: 0;
-      height: 0;
+    .drop:hover, .drop.over { border-color: var(--brand); background: var(--brand-soft); }
+    .drop-icon { width: 36px; height: 36px; margin: 0 auto 8px; color: var(--brand); }
+    .drop-title { font-weight: 600; font-size: 13px; }
+    .drop-hint { color: var(--text-2); margin-top: 2px; }
+    .file {
+      display: none; align-items: center; gap: 10px;
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
     }
-    
-    .toggle-slider {
-      position: absolute;
-      cursor: pointer;
-      inset: 0;
-      background: var(--bg-accent);
-      border-radius: 11px;
-      transition: 0.3s;
+    .file.visible { display: flex; }
+    .file-badge {
+      width: 32px; height: 38px; border-radius: 5px; flex: none;
+      background: #d24726; color: #fff; font-size: 9px; font-weight: 700;
+      display: grid; place-items: end center; padding-bottom: 5px;
     }
-    
-    .toggle-slider::before {
-      content: '';
-      position: absolute;
-      height: 16px;
-      width: 16px;
-      left: 3px;
-      bottom: 3px;
-      background: var(--text-secondary);
-      border-radius: 50%;
-      transition: 0.3s;
+    .file-meta { min-width: 0; flex: 1; }
+    .file-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .file-size { color: var(--text-2); font-size: 11px; }
+    .link { color: var(--brand); font-weight: 500; padding: 4px 6px; border-radius: 5px; }
+    .link:hover { background: var(--brand-soft); }
+    .file-input { display: none; }
+
+    /* Options */
+    .section-title { font-size: 11px; font-weight: 600; color: var(--text-2); text-transform: uppercase; letter-spacing: .4px; }
+    .opts { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    .opt { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; }
+    .opt + .opt { border-top: 1px solid var(--border); }
+    .opt.sub { padding-left: 28px; }
+    .opt.disabled { opacity: .45; }
+    .opt-text { flex: 1; min-width: 0; }
+    .opt-label { font-weight: 500; }
+    .opt-hint { color: var(--text-2); font-size: 11px; margin-top: 1px; }
+    .switch { position: relative; width: 28px; height: 16px; flex: none; margin-top: 1px; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .switch span { position: absolute; inset: 0; border-radius: 8px; background: var(--border); transition: background .15s; cursor: pointer; }
+    .switch span::before { content: ''; position: absolute; width: 12px; height: 12px; left: 2px; top: 2px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .15s; }
+    .switch input:checked + span { background: var(--brand); }
+    .switch input:checked + span::before { transform: translateX(12px); }
+    .switch input:disabled + span { cursor: default; }
+
+    /* Buttons */
+    .primary {
+      height: 36px; border-radius: var(--radius); width: 100%;
+      background: var(--brand); color: #fff; font-weight: 600;
+      transition: background .15s;
     }
-    
-    .toggle input:checked + .toggle-slider {
-      background: var(--accent);
+    .primary:hover:not(:disabled) { background: var(--brand-hover); }
+    .primary:disabled { opacity: .4; }
+
+    .actions { display: flex; gap: 8px; }
+    .secondary {
+      height: 36px; padding: 0 14px; border-radius: var(--radius); flex: none;
+      border: 1px solid var(--border); font-weight: 500;
     }
-    
-    .toggle input:checked + .toggle-slider::before {
-      background: white;
-      transform: translateX(18px);
+    .secondary:hover { background: var(--bg-hover); }
+    .secondary[hidden] { display: none; }
+    .field {
+      width: 96px; height: 26px; flex: none; padding: 0 8px;
+      font: inherit; color: var(--text); background: var(--bg);
+      border: 1px solid var(--border); border-radius: 6px; outline: none;
     }
+    .field:focus { border-color: var(--brand); }
+    .field.invalid { border-color: var(--err); }
+    .field::placeholder { color: var(--text-3); }
+    .opt-hint.err { color: var(--err); }
+    .copy {
+      margin: 8px 0 0 22px; padding: 3px 8px; border-radius: 5px;
+      border: 1px solid var(--border); font-size: 11px; color: var(--text-2);
+    }
+    .copy:hover { background: var(--bg-hover); color: var(--text); }
+    .version { margin-left: 6px; color: var(--text-3); font-size: 10px; font-weight: 400; }
+
+    /* Progress */
+    .progress { display: none; }
+    .progress.visible { display: block; }
+    .bar { height: 4px; background: var(--bg-2); border-radius: 2px; overflow: hidden; }
+    .fill { height: 100%; width: 0; background: var(--brand); border-radius: 2px; transition: width .25s ease; }
+    .progress-text { color: var(--text-2); font-size: 11px; margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Result */
+    .result { display: none; border-radius: 10px; padding: 10px 12px; }
+    .result.visible { display: block; }
+    .result.ok { background: var(--ok-soft); }
+    .result.err { background: var(--err-soft); }
+    .result-head { display: flex; gap: 8px; align-items: flex-start; font-weight: 600; }
+    .result.ok .result-head { color: var(--ok); }
+    .result.err .result-head { color: var(--err); }
+    .result-sub { color: var(--text-2); margin: 2px 0 0 22px; word-break: break-word; }
+    .result-icon { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+    details { margin: 8px 0 0 22px; }
+    summary { cursor: pointer; font-weight: 500; color: var(--warn); list-style: none; }
+    summary::-webkit-details-marker { display: none; }
+    summary::before { content: '▸'; display: inline-block; width: 12px; transition: transform .15s; }
+    details[open] summary::before { transform: rotate(90deg); }
+    details ul { list-style: none; margin-top: 4px; display: flex; flex-direction: column; gap: 3px; }
+    details li { color: var(--text-2); font-size: 11px; word-break: break-word; }
+    details li b { color: var(--text); font-weight: 500; }
+
+    /* Export */
+    .card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+    .card-title { font-weight: 600; font-size: 13px; }
+    .muted { color: var(--text-2); }
+    .scope { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--bg-2); }
+    .scope-count { font-size: 20px; font-weight: 600; min-width: 28px; text-align: center; color: var(--brand); }
+    .scope-text { font-weight: 500; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <h1>PPTX → Figma</h1>
-      <p>Import PowerPoint files as editable Figma elements</p>
+  <header class="header">
+    <div class="logo" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 5h8m0 0L8.5 2.5M11 5 8.5 7.5M13 11H5m0 0 2.5-2.5M5 11l2.5 2.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
-    
-    <div class="drop-zone" id="dropZone">
-      <div class="drop-zone-icon">
-        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <rect x="8" y="8" width="48" height="48" rx="8" stroke="#ED6C47" stroke-width="2" fill="none"/>
-          <path d="M32 20V44M20 32H44" stroke="#ED6C47" stroke-width="2" stroke-linecap="round"/>
-        </svg>
+    <div>
+      <div class="title">PPTX ⇄ Figma<span class="version" id="version"></span></div>
+      <div class="subtitle" data-i18n="subtitle">PowerPoint ⇄ editable Figma layers</div>
+    </div>
+    <button class="lang" id="langBtn" data-i18n="langLabel" data-i18n-title="langTitle">中文</button>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab" role="tab" id="tabImport" aria-selected="true" data-panel="panelImport" data-i18n="tabImport">Import</button>
+    <button class="tab" role="tab" id="tabExport" aria-selected="false" data-panel="panelExport" data-i18n="tabExport">Export</button>
+  </nav>
+
+  <!-- Import -->
+  <section class="panel active" id="panelImport" role="tabpanel">
+    <div class="scroll">
+      <div class="drop" id="dropZone">
+        <svg class="drop-icon" viewBox="0 0 36 36" fill="none"><rect x="4" y="4" width="28" height="28" rx="7" stroke="currentColor" stroke-width="1.6"/><path d="M18 11.5v13M11.5 18h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <div class="drop-title" data-i18n="dropTitle">Drop a .pptx file here</div>
+        <div class="drop-hint" data-i18n="dropHint">or click to browse</div>
       </div>
-      <div class="drop-zone-text">Drop your .pptx file here</div>
-      <div class="drop-zone-hint">or click to browse</div>
-    </div>
-    
-    <input type="file" id="fileInput" class="file-input" accept=".pptx">
-    
-    <div class="file-info" id="fileInfo">
-      <div class="file-name" id="fileName"></div>
-      <div class="file-size" id="fileSize"></div>
-    </div>
-    
-    <div class="options">
-      <div class="options-title">Import Options</div>
-      <div class="option-item">
-        <span class="option-label">Create separate frames per slide</span>
-        <label class="toggle">
-          <input type="checkbox" id="separateFrames" checked>
-          <span class="toggle-slider"></span>
+      <input type="file" id="fileInput" class="file-input" accept=".pptx">
+      <div class="file" id="fileInfo">
+        <div class="file-badge">PPT</div>
+        <div class="file-meta">
+          <div class="file-name" id="fileName"></div>
+          <div class="file-size" id="fileSize"></div>
+          <div class="file-size" id="fileNote"></div>
+        </div>
+        <button class="link" id="changeFile" data-i18n="change">Change</button>
+      </div>
+
+      <div class="section-title" data-i18n="optionsTitle">Options</div>
+      <div class="opts">
+        <label class="opt" id="slidesRow">
+          <div class="opt-text"><div class="opt-label" data-i18n="optSlides"></div><div class="opt-hint" id="slidesHint" data-i18n="optSlidesHint"></div></div>
+          <input class="field" id="slidesInput" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" data-i18n-placeholder="optSlidesAll">
+        </label>
+        <label class="opt" id="videosRow">
+          <div class="opt-text"><div class="opt-label" data-i18n="optVideos"></div><div class="opt-hint" data-i18n="optVideosHint"></div></div>
+          <span class="switch"><input type="checkbox" id="importVideos"><span></span></span>
+        </label>
+        <label class="opt">
+          <div class="opt-text"><div class="opt-label" data-i18n="optSeparate"></div><div class="opt-hint" data-i18n="optSeparateHint"></div></div>
+          <span class="switch"><input type="checkbox" id="separateFrames" checked><span></span></span>
+        </label>
+        <label class="opt">
+          <div class="opt-text"><div class="opt-label" data-i18n="optNames"></div><div class="opt-hint" data-i18n="optNamesHint"></div></div>
+          <span class="switch"><input type="checkbox" id="preserveNames" checked><span></span></span>
+        </label>
+        <label class="opt">
+          <div class="opt-text"><div class="opt-label" data-i18n="optOrganize"></div><div class="opt-hint" data-i18n="optOrganizeHint"></div></div>
+          <span class="switch"><input type="checkbox" id="organizeLayers" checked><span></span></span>
+        </label>
+        <label class="opt sub" id="autoLayoutRow">
+          <div class="opt-text"><div class="opt-label" data-i18n="optAutoLayout"></div><div class="opt-hint" data-i18n="optAutoLayoutHint"></div></div>
+          <span class="switch"><input type="checkbox" id="autoLayout"><span></span></span>
         </label>
       </div>
-      <div class="option-item">
-        <span class="option-label">Preserve layer names</span>
-        <label class="toggle">
-          <input type="checkbox" id="preserveNames" checked>
-          <span class="toggle-slider"></span>
-        </label>
-      </div>
-      <div class="option-item">
-        <span class="option-label" title="Wrap cards and boxes in frames with their contents, and name layers from their text">Organize layers (group cards, name from text)</span>
-        <label class="toggle">
-          <input type="checkbox" id="organizeLayers" checked>
-          <span class="toggle-slider"></span>
-        </label>
-      </div>
-      <div class="option-item option-sub" id="autoLayoutRow">
-        <span class="option-label" title="Cards become Auto Layout frames that reflow when you edit them. Spacing can shift by up to 3px; cards that would move more keep exact positions.">Auto Layout in cards (editable)</span>
-        <label class="toggle">
-          <input type="checkbox" id="autoLayout">
-          <span class="toggle-slider"></span>
-        </label>
+
+      <div class="result" id="importResult"></div>
+    </div>
+    <div class="footer">
+      <div class="progress" id="importProgress"><div class="bar"><div class="fill"></div></div><div class="progress-text"></div></div>
+      <div class="actions">
+        <button class="primary" id="importBtn" disabled data-i18n="importBtn">Import to Figma</button>
+        <button class="secondary" id="cancelBtn" hidden data-i18n="cancel">Cancel</button>
       </div>
     </div>
-    
-    <button class="import-btn" id="importBtn">Import to Figma</button>
-    
-    <div class="progress" id="progress">
-      <div class="progress-bar">
-        <div class="progress-fill" id="progressFill"></div>
+  </section>
+
+  <!-- Export -->
+  <section class="panel" id="panelExport" role="tabpanel">
+    <div class="scroll">
+      <div class="card">
+        <div class="card-title" data-i18n="exportTitle">Figma → PowerPoint</div>
+        <div class="muted" data-i18n="exportIntro"></div>
       </div>
-      <div class="progress-text" id="progressText">Processing...</div>
+      <div class="scope">
+        <div class="scope-count" id="scopeCount">–</div>
+        <div>
+          <div class="scope-text" id="scopeText"></div>
+          <div class="muted" id="scopeHint"></div>
+        </div>
+      </div>
+      <div class="result" id="exportResult"></div>
     </div>
-    
-    <div class="status" id="status"></div>
-  </div>
-  
+    <div class="footer">
+      <div class="progress" id="exportProgress"><div class="bar"><div class="fill"></div></div><div class="progress-text"></div></div>
+      <button class="primary" id="exportBtn" data-i18n="exportBtn">Export to .pptx</button>
+    </div>
+  </section>
   <!-- BUNDLED_JS -->
 </body>
 </html>
-

@@ -35,8 +35,10 @@ yarn-error.log*
 *.tmp
 *.temp
 
-# Verification harness artifacts & fixtures
+# Test fixtures: only the public, synthetic decks are tracked (built by
+# test/harness/make-*-fixture.ps1). Anything else put here (real decks) stays local.
+test/fixtures/*
+!test/fixtures/sample/
+!test/fixtures/p0/
 test/fixtures/*/out/
-test/fixtures/**/*.pptx
 test/harness/_*.ts
-

@@ -18,6 +18,8 @@ const xmlParser = new XMLParser({
   preserveOrder: false,
   removeNSPrefix: true,
   parseAttributeValue: false,
+  // Keep element text as written: "+1" and "000" must not become 1 and 0.
+  parseTagValue: false,
   trimValues: false,
   isArray: (tagName) => {
     // These elements commonly appear multiple times
@@ -39,9 +41,24 @@ export interface ParsedElement {
 /**
  * Parse XML string to object
  */
+/**
+ * Elements whose order among siblings of *different* names matters. The parser
+ * groups children by tag name, which would put every <p:sp> before every
+ * <p:pic> (wrong z-order), every <a:br> after every <a:r> (wrong line breaks)
+ * and scramble path commands. Each of these start tags gets a sequence number
+ * attribute (_xo) that getChildren() sorts by.
+ */
+const ORDERED_TAGS = /<((?:[A-Za-z_][\w.-]*:)?(?:sp|pic|grpSp|graphicFrame|cxnSp|contentPart|AlternateContent|r|br|fld|moveTo|lnTo|cubicBezTo|quadBezTo|arcTo|close))(?=[\s/>])/g;
+export const ORDER_ATTR = '@__xo';
+
+function tagChildOrder(xml: string): string {
+  let n = 0;
+  return xml.replace(ORDERED_TAGS, (_m, tag) => `<${tag} _xo="${++n}"`);
+}
+
 export function parseXML(xmlString: string): ParsedElement {
   try {
-    const result = xmlParser.parse(xmlString);
+    const result = xmlParser.parse(tagChildOrder(xmlString));
     return result;
   } catch (error) {
     throw new Error(`XML parsing error: ${error}`);
@@ -171,7 +188,14 @@ export function getChildren(parent: ParsedElement): { name: string; element: Par
       results.push({ name: key, element: value });
     }
   }
-  
+
+  // Restore document order for sequence-tagged elements (see ORDERED_TAGS).
+  // Untagged children keep their relative order and come first.
+  if (results.some((r) => r.element[ORDER_ATTR] !== undefined)) {
+    const ord = (r: { element: ParsedElement }) => Number(r.element[ORDER_ATTR] ?? -1);
+    results.sort((a, b) => ord(a) - ord(b));
+  }
+
   return results;
 }
 
@@ -282,22 +306,26 @@ function applyColorModifiers(baseColor: string, colorElement: ParsedElement): st
   let g = parseInt(color.slice(3, 5), 16);
   let b = parseInt(color.slice(5, 7), 16);
   
-  // Apply tint (lighten toward white)
-  if (tint) {
-    const val = getAttributeAsNumber(tint, 'val', 100000) / 100000;
-    r = Math.round(r + (255 - r) * (1 - val));
-    g = Math.round(g + (255 - g) * (1 - val));
-    b = Math.round(b + (255 - b) * (1 - val));
+  // Tint and shade work on linear light, not on the sRGB numbers: PowerPoint
+  // renders accent1 #156082 at tint 40% as #CCD2D8, not as the #A1BFCD that
+  // mixing the sRGB values gives.
+  if (tint || shade) {
+    const toLinear = (v: number) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    const toSrgb = (l: number) => { const c = Math.min(1, Math.max(0, l)); return Math.round((c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055) * 255); };
+    let lr = toLinear(r), lg = toLinear(g), lb = toLinear(b);
+    if (tint) {
+      // toward white: keep `val` of the colour
+      const val = getAttributeAsNumber(tint, 'val', 100000) / 100000;
+      lr = lr * val + (1 - val); lg = lg * val + (1 - val); lb = lb * val + (1 - val);
+    }
+    if (shade) {
+      // toward black
+      const val = getAttributeAsNumber(shade, 'val', 100000) / 100000;
+      lr *= val; lg *= val; lb *= val;
+    }
+    r = toSrgb(lr); g = toSrgb(lg); b = toSrgb(lb);
   }
-  
-  // Apply shade (darken toward black)
-  if (shade) {
-    const val = getAttributeAsNumber(shade, 'val', 100000) / 100000;
-    r = Math.round(r * val);
-    g = Math.round(g * val);
-    b = Math.round(b * val);
-  }
-  
+
   // Apply luminance modification
   if (lumMod || lumOff) {
     // Convert to HSL
@@ -415,6 +443,12 @@ export function parseColor(colorElement: ParsedElement | null, themeColors?: Map
   if (schemeClr) {
     const val = getAttribute(schemeClr, 'val');
     if (val) {
+      // A style reference (fillRef/lnRef/effectRef) can bind phClr to a concrete
+      // color; callers pass it in the theme map under 'phClr'.
+      if (val === 'phClr' && themeColors && themeColors.has('phClr')) {
+        return applyColorModifiers(themeColors.get('phClr')!, schemeClr);
+      }
+
       // Apply alias mapping
       const mappedVal = schemeColorAliases[val] || val;
       
@@ -468,6 +502,29 @@ export function parseColor(colorElement: ParsedElement | null, themeColors?: Map
     }
   }
   
+  // scRGB percentages (linear light) → sRGB
+  const scrgbClr = getChildByLocalName(colorElement, 'scrgbClr');
+  if (scrgbClr) {
+    const lin = (k: string) => getAttributeAsNumber(scrgbClr, k, 0) / 100000;
+    const toS = (c: number) => {
+      const v = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      return Math.max(0, Math.min(255, Math.round(v * 255)));
+    };
+    const hex = [lin('r'), lin('g'), lin('b')].map((c) => toS(c).toString(16).padStart(2, '0')).join('');
+    return applyColorModifiers(`#${hex}`.toUpperCase(), scrgbClr);
+  }
+
+  // HSL color (hue in 60000ths of a degree, sat/lum in 100000ths)
+  const hslClr = getChildByLocalName(colorElement, 'hslClr');
+  if (hslClr) {
+    const h = getAttributeAsNumber(hslClr, 'hue', 0) / 60000 / 360;
+    const sat = getAttributeAsNumber(hslClr, 'sat', 0) / 100000;
+    const lum = getAttributeAsNumber(hslClr, 'lum', 0) / 100000;
+    const rgb = hslToRgb(h, sat, lum);
+    const hex = [rgb.r, rgb.g, rgb.b].map((c) => c.toString(16).padStart(2, '0')).join('');
+    return applyColorModifiers(`#${hex}`.toUpperCase(), hslClr);
+  }
+
   // Check for sysClr (system color)
   const sysClr = getChildByLocalName(colorElement, 'sysClr');
   if (sysClr) {
@@ -500,6 +557,60 @@ export function parseColor(colorElement: ParsedElement | null, themeColors?: Map
   }
   
   return undefined;
+}
+
+const COLOR_NODE_NAMES = ['srgbClr', 'schemeClr', 'prstClr', 'sysClr', 'scrgbClr', 'hslClr'];
+
+/** The color-choice child (srgbClr, schemeClr, ...) of a fill/color container. */
+function findColorNode(colorElement: ParsedElement | null): ParsedElement | null {
+  if (!colorElement || typeof colorElement !== 'object') return null;
+  for (const n of COLOR_NODE_NAMES) {
+    const c = getChildByLocalName(colorElement, n);
+    if (c !== null) return c;
+  }
+  return null;
+}
+
+/**
+ * Alpha (0-1) of a color container such as <a:solidFill>, <a:gs> or
+ * <a:outerShdw>, from the color's alpha / alphaMod / alphaOff modifiers.
+ * OOXML: alpha sets the value, alphaMod multiplies, alphaOff adds (all in
+ * 100000ths). Absent modifiers mean fully opaque.
+ */
+export function parseColorAlpha(colorElement: ParsedElement | null): number {
+  const node = findColorNode(colorElement);
+  if (!node || typeof node !== 'object') return 1;
+  let a = 1;
+  const alpha = getChildByLocalName(node, 'alpha');
+  if (alpha !== null) a = getAttributeAsNumber(alpha, 'val', 100000) / 100000;
+  for (const mod of getChildrenByLocalName(node, 'alphaMod')) {
+    a *= getAttributeAsNumber(mod, 'val', 100000) / 100000;
+  }
+  for (const off of getChildrenByLocalName(node, 'alphaOff')) {
+    a += getAttributeAsNumber(off, 'val', 0) / 100000;
+  }
+  return Math.max(0, Math.min(1, a));
+}
+
+/** parseColor plus its alpha. */
+export function parseColorWithAlpha(
+  colorElement: ParsedElement | null,
+  themeColors?: Map<string, string>,
+): { color: string; alpha: number } | undefined {
+  const color = parseColor(colorElement, themeColors);
+  if (!color) return undefined;
+  return { color, alpha: parseColorAlpha(colorElement) };
+}
+
+/** A copy of the theme color map with phClr bound to a style-reference color. */
+export function withPlaceholderColor(
+  themeColors: Map<string, string> | undefined,
+  phClr: string | undefined,
+): Map<string, string> | undefined {
+  if (!phClr) return themeColors;
+  const m = new Map(themeColors || []);
+  m.set('phClr', phClr);
+  return m;
 }
 
 /**
@@ -715,7 +826,14 @@ export function resolveThemeFont(
 /**
  * Parse line/border properties
  */
-export function parseLineProperties(lnElement: ParsedElement | null, themeColors?: Map<string, string>): { color: string; width: number } | undefined {
+/** <a:prstDash val> → dash/gap lengths in multiples of the line width (PowerPoint's own ratios). */
+const PRESET_DASHES: Record<string, number[]> = {
+  dash: [4, 3], sysDash: [3, 1], lgDash: [8, 3], dot: [1, 3], sysDot: [1, 1],
+  dashDot: [4, 3, 1, 3], sysDashDot: [3, 1, 1, 1], lgDashDot: [8, 3, 1, 3],
+  lgDashDotDot: [8, 3, 1, 3, 1, 3], sysDashDotDot: [3, 1, 1, 1, 1, 1],
+};
+
+export function parseLineProperties(lnElement: ParsedElement | null, themeColors?: Map<string, string>): { color: string; width: number; opacity: number; gradient?: ParsedFill; dash?: number[]; cap?: 'round' | 'square' } | undefined {
   if (!lnElement) return undefined;
 
   // An explicit <a:noFill/> on the line means no stroke. Empty self-closing
@@ -731,15 +849,49 @@ export function parseLineProperties(lnElement: ParsedElement | null, themeColors
   const width = getAttributeAsNumber(lnElement, 'w', 12700); // Default 1pt in EMU
   const widthPx = width / 12700; // Convert from EMU to points/pixels
 
-  const color = parseColor(solidFill, themeColors) || '#000000';
+  // A gradient line is approximated by its first stop.
+  let colorSource: ParsedElement | null = solidFill;
+  if (colorSource === null && gradFill) {
+    const gsLst = getChildByLocalName(gradFill, 'gsLst');
+    colorSource = gsLst ? getChildrenByLocalName(gsLst, 'gs')[0] ?? null : null;
+  }
+  const color = parseColor(colorSource, themeColors) || '#000000';
+  const opacity = parseColorAlpha(colorSource);
+  const gradient = solidFill === null && gradFill ? parseGradientFill(gradFill, themeColors) : undefined;
+  const prstDash = getChildByLocalName(lnElement, 'prstDash');
+  const dashVal = prstDash ? getAttribute(prstDash, 'val') : null;
+  let dash = dashVal ? PRESET_DASHES[dashVal] : undefined;
+  // <a:custDash><a:ds d sp/>…: lengths in 1/1000 % of the line width.
+  const custDash = getChildByLocalName(lnElement, 'custDash');
+  if (!dash && custDash) {
+    const pattern: number[] = [];
+    for (const ds of getChildrenByLocalName(custDash, 'ds')) {
+      pattern.push(getAttributeAsNumber(ds, 'd', 100000) / 100000, getAttributeAsNumber(ds, 'sp', 100000) / 100000);
+    }
+    if (pattern.length) dash = pattern;
+  }
 
-  return { color, width: widthPx };
+  const capAttr = getAttribute(lnElement, 'cap');
+  const cap = capAttr === 'rnd' ? 'round' as const : capAttr === 'sq' ? 'square' as const : undefined;
+
+  return { color, width: widthPx, opacity, gradient, dash, cap };
 }
 
 /**
  * Parse fill properties
  */
-export function parseFillProperties(element: ParsedElement, themeColors?: Map<string, string>): { type: 'solid' | 'gradient' | 'none'; color?: string; opacity?: number } | undefined {
+export interface ParsedFill {
+  type: 'solid' | 'gradient' | 'none';
+  color?: string;
+  opacity?: number;
+  gradientStops?: Array<{ color: string; position: number; opacity: number }>;
+  gradientAngle?: number;
+  gradientScaled?: boolean;
+  gradientKind?: 'linear' | 'radial';
+  gradientCenter?: { x: number; y: number };
+}
+
+export function parseFillProperties(element: ParsedElement, themeColors?: Map<string, string>): ParsedFill | undefined {
   // Check for noFill. Empty self-closing elements parse to '' (falsy), so test
   // for presence with !== null rather than truthiness.
   if (getChildByLocalName(element, 'noFill') !== null) {
@@ -750,22 +902,61 @@ export function parseFillProperties(element: ParsedElement, themeColors?: Map<st
   const solidFill = getChildByLocalName(element, 'solidFill');
   if (solidFill !== null) {
     const color = parseColor(solidFill, themeColors);
-    return { type: 'solid', color, opacity: 1 };
+    return { type: 'solid', color, opacity: parseColorAlpha(solidFill) };
   }
-  
-  // Check for gradFill
+
   const gradFill = getChildByLocalName(element, 'gradFill');
-  if (gradFill) {
-    // For now, return first color in gradient
-    const gsLst = getChildByLocalName(gradFill, 'gsLst');
-    if (gsLst) {
-      const gsElements = getChildrenByLocalName(gsLst, 'gs');
-      if (gsElements.length > 0) {
-        const color = parseColor(gsElements[0], themeColors);
-        return { type: 'gradient', color, opacity: 1 };
-      }
-    }
-  }
-  
+  if (gradFill) return parseGradientFill(gradFill, themeColors);
+
   return undefined;
+}
+
+/**
+ * Parse <a:gradFill>: every stop with its own alpha, plus direction.
+ * lin/@ang is in 60000ths of a degree, clockwise from +x (y down).
+ * path="circle|rect|shape" gradients are treated as radial about the
+ * fillToRect center.
+ */
+export function parseGradientFill(gradFill: ParsedElement, themeColors?: Map<string, string>): ParsedFill | undefined {
+  const gsLst = getChildByLocalName(gradFill, 'gsLst');
+  if (!gsLst) return undefined;
+  const stops = getChildrenByLocalName(gsLst, 'gs')
+    .map((gs) => {
+      const color = parseColor(gs, themeColors);
+      if (!color) return null;
+      return {
+        color,
+        position: Math.max(0, Math.min(1, getAttributeAsNumber(gs, 'pos', 0) / 100000)),
+        opacity: parseColorAlpha(gs),
+      };
+    })
+    .filter((x): x is { color: string; position: number; opacity: number } => x !== null)
+    .sort((a, b) => a.position - b.position);
+  if (stops.length === 0) return undefined;
+
+  const result: ParsedFill = {
+    type: 'gradient',
+    color: stops[0].color,
+    opacity: stops[0].opacity,
+    gradientStops: stops,
+    gradientKind: 'linear',
+    gradientAngle: 0,
+  };
+
+  const lin = getChildByLocalName(gradFill, 'lin');
+  const path = getChildByLocalName(gradFill, 'path');
+  if (path !== null && path !== undefined && getAttribute(path, 'path')) {
+    result.gradientKind = 'radial';
+    const ftr = getChildByLocalName(path, 'fillToRect');
+    const l = ftr ? getAttributeAsNumber(ftr, 'l', 0) / 100000 : 0.5;
+    const t = ftr ? getAttributeAsNumber(ftr, 't', 0) / 100000 : 0.5;
+    const r = ftr ? getAttributeAsNumber(ftr, 'r', 0) / 100000 : 0.5;
+    const b = ftr ? getAttributeAsNumber(ftr, 'b', 0) / 100000 : 0.5;
+    result.gradientCenter = { x: (l + (1 - r)) / 2, y: (t + (1 - b)) / 2 };
+  } else if (lin !== null && lin !== undefined) {
+    result.gradientAngle = getAttributeAsNumber(lin, 'ang', 0) / 60000;
+    const scaled = getAttribute(lin, 'scaled');
+    result.gradientScaled = scaled === '1' || scaled === 'true';
+  }
+  return result;
 }

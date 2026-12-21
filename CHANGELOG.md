@@ -1,111 +1,42 @@
-# Project Improvement Log: PPTX to Figma
+# Changelog
 
-このドキュメントでは、PPTXからFigmaへの変換プラグインの開発における主要な問題、その原因、および解決策を記録します。
+## 2.0.0
 
-## 2026-12-09: カードの Auto Layout（Auto Layout in cards）
+First release of this fork of [pptx-to-design](https://github.com/iori73/pptx-to-design). The plugin is renamed **PPTX ⇄ Figma** and gets its own plugin ID.
 
-**背景:** 「Organize layers」でカードはフレームにまとまったが、中身は位置が固定のままで、テキストを直しても下の行が動かず、Figma で編集しやすい構造ではなかった。
+### New
 
-**変更:**
-- 取り込みオプションに「Auto Layout in cards (editable)」を追加（既定でオフ。「Organize layers」がオンのときだけ選べる）。
-- `src/structure/autoLayout.ts`: カードの中身が上から下へ並んでいるとき、そのカードを縦の Auto Layout フレームにする。
-  - 縦に重なる要素（アバターの円と写真など）は、1つのフレームにまとめる（写真と円なら「Avatar」）。コンストレイントで横位置を保つ。
-  - 幅いっぱいの要素は Fill（STRETCH）。狭い要素は全幅の行に入れて、左寄せ・中央・右寄せを保つ。
-  - 間隔は1つの値にそろえる。差は、テキストの最小の高さ（PowerPoint の箱の高さ）と行の下の余白で吸収する。
-  - 枠線の背景は、絶対配置のまま一番後ろに置く。
-  - **安全装置:** 適用する前に全要素の位置を予測し、3px より大きくずれるカードは Auto Layout にせず、正確な位置のまま残す（重なりのある吹き出しなど）。
-- 検証用のモックに Auto Layout の計算を追加。テキストの高さを Figma と同じく「中身の高さ」で返すように修正（ground truth との差が 0.1907 → 0.1899 に改善）。
+- **Export Figma → PowerPoint.** Frames become slides with native text, shapes, pictures, groups, gradients, shadows and corner radii. Masks, overflowing clipped content, blurs and videos are exported as pictures, and the result lists them.
+- **Large files.** The `.pptx` is read lazily in the plugin window: only the parts the import uses are read from disk, video and audio never enter memory, oversize images are downscaled before they reach Figma, and parts are handed to the plugin a few megabytes at a time. A 430 MB deck that used to take minutes to transfer now starts converting in seconds.
+- **Slide range** (`1-5, 8`) and **Cancel** (slides already built are kept).
+- **Videos**: poster frames by default, named `▶ …`; optionally real video fills.
+- **Import report**: substituted fonts, elements that could not be converted exactly, and a **Copy diagnostics** button for bug reports.
+- **SmartArt** is imported as editable shapes and text (it used to be dropped).
+- **Table styles**: header row, banded rows, first/last column, borders and text colour from `tableStyles.xml`; cell margins; per-side borders.
+- **About 60 preset shapes** drawn from their ECMA-376 definitions, adjust values included: arrows, stars, callouts, brackets and braces, flowchart shapes, heart, donut, pie, arc, block arc, cylinder, snipped rectangles, curved connectors and more. Unsupported presets are reported instead of silently becoming rectangles.
+- **Custom geometry** (`custGeom`) including arcs; elbow and curved connectors; arrowheads on lines.
+- **Interface** redesigned, follows Figma's light/dark theme, English by default with a 中文 switch.
 
-**検証:**
-- `npm run test:structure`: カードが縦の Auto Layout になり、背景は絶対配置、テキストは Fill、全要素が元の位置から 3px 以内（合成スライドでは 0px）。
-- 組合員理解ブック（18枚）: Auto Layout になったのは 12 フレーム（3枚目のペルソナ4枚など）。見た目が変わったのは2枚だけで、行が約1.5px 左に寄り、1〜2か所で改行の位置が1文字ずれる程度。オフのときは、全スライドが従来とバイト単位で同一。
+### Fidelity fixes
 
-## 2026-12-08: レイヤーの整理（Organize layers）
+- Transparency on fills, lines, gradient stops, text and pictures; all rounded-rectangle variants with their adjust values; outer and inner shadows, glow, theme effect styles.
+- Flips and rotation for shapes, pictures, groups and text; mirrored preset shapes.
+- Picture crop (`srcRect`) that stretches like PowerPoint; elliptical and rounded picture frames; SVG pictures as vectors; EMF pictures that hold a bitmap.
+- Layout and master artwork, `showMasterSp`, hidden shapes (imported as hidden layers).
+- Text: list-style inheritance (`lstStyle`, `defaultTextStyle`), tri-state bold/italic, typefaces with the weight in their name ("Poppins SemiBold"), insets and anchors, no-wrap boxes, autofit, letter spacing, caps, text that looks like a number ("+1", "000") kept as text.
+- Mixed paragraph alignment in one box: one text layer per alignment.
+- Missing italic styles are imitated by slanting the text box; every font substitution is listed.
+- `tint` and `shade` colour modifiers are computed in linear light, as PowerPoint does.
+- Images over 4096 px are downscaled instead of failing.
+- A shape whose arrowheads Figma refuses is still drawn (as a plain line) and reported.
+- Fonts: a family with several widths picks the right one (Arial no longer comes out as Arial Narrow); localized font names written by Chinese, Japanese and Korean Office ("微软雅黑", "等线", "ＭＳ ゴシック") are matched to the English names Figma lists.
+- Lines: arrowheads on elbow and curved connectors; round and square line caps; round dots stay round; a plain line's stroke is centred where PowerPoint draws it (Figma paints a line layer's stroke on one side); connector layer names are kept.
+- Export: straight lines and arrows are written as PowerPoint lines (unrotated box, flips, real arrowheads) and survive PowerPoint → Figma → PowerPoint unchanged; dash patterns with round caps keep their spacing.
+- Slide range accepts spaces, full-width digits and Chinese punctuation ("1-3, 8", "１－３，８").
 
-**背景:** スクリプトで生成されたスライドなど、PowerPoint 側にグループがないデッキは、全要素が「TextBox 33」「Oval 28」「Rectangle 12」としてスライド直下に平らに並び、カード（背景の四角＋アバター＋テキスト）を1つの単位として選択・移動・再利用できなかった。
+### Project
 
-**変更:**
-- 取り込みオプションに「Organize layers」を追加（既定でオン）。変換前に、解析済みのデータに対して `src/structure/organize.ts` の `organizeElements` を実行する。
-- **カードのフレーム化:** 回転のない、塗りか枠線を持つ四角形（スライドの90%未満）が、後ろの要素を内側に含むとき、その四角形を Frame（`clipsContent=false`）にして中身を入れる。入れ子のカードにも対応（最も小さい枠を親にする）。
-- **重なり順の保証:** 間にある別の要素がその子と重なる場合は、子を枠に入れない。描画順が変わらないことを保証するため。
-- **見た目は不変:** 塗りだけの枠は Frame 自体の塗りと角丸に移す。枠線やテキストを持つ枠は、「Background」レイヤーとしてフレーム内に残す（Figma ではフレームの枠線が子の上に描かれるため）。
-- **名前の付け直し:** 自動名（TextBox / Rectangle / Oval / テキスト ボックス / 正方形/長方形 等＋番号）だけを、テキストの1行目（最大40字）に置き換える。カードは、一番上のテキストの名前になる。作者が付けた名前はそのまま。
+- Public sample deck with PowerPoint's own renders (`test/fixtures/sample`), a dependency-free visual score (`npm run test:visual`) and structural checks (`npm test`), CI on every push.
+- MIT license file; README in English and Chinese.
 
-**検証:**
-- `test/harness/check-structure.ts`（`npm run test:structure`）: 合成スライドで、フレーム化・名前・重なり順・背景の除外・オンとオフで画素が同一であることを確認。
-- demo.pptx（24枚）: オンにして描画した結果は、従来の描画と全スライドでバイト単位で同一。自動名は 577 から 119 に減った（残りはテキストを持たない画像と図形）。
-
-## 2026-06-12: 再現精度の大幅改善（レイアウト崩れ・要素欠落の解消）
-
-実際の業務スライド（24枚・662要素）を対象に、ヘッドレス検証ハーネス（`test/harness/`：実パーサ＋コンバータをNode上で実行→SVG/PNG描画→LibreOfficeで描画した正解画像とdiff）を新設し、根本原因を特定して修正しました。
-
-**修正した主な不具合**
-- **グループ内要素の座標ずれ:** PPTXのグループ子座標系（`chOff`/`chExt`）を親座標へ正しく変換。コンバータ側の二重移動（`group.x/y`の再代入）も除去。
-- **テキスト付き図形の消失:** テキスト付き図形が `figma.currentPage` 直下にグループ化され、スライドフレーム外へ抜けて消えていた問題を修正（正しい親へグループ化）。
-- **テーマ参照図形が透明になる:** `<p:style>` の `fillRef`/`lnRef`/`fontRef`（テーマ色参照）を解決。多数の塗り・枠線・文字色が反映されず透明だった図形を正しく描画。
-- **`noFill` 誤判定:** 空要素が空文字（falsy）としてパースされ `noFill` を検出できず、不要な塗り・枠線が出ていた問題を修正。
-- **テキストの継承:** タイトル等の文字色・フォントをレイアウト→マスターのプレースホルダ継承で正しく解決。テーマフォント参照（`+mj-lt`/`+mn-ea` 等）も解決し、Interへの誤フォールバックを抑制。
-- **テキスト描画の統一:** 図形内テキスト・表セルも、実フォント／ラン単位の色・サイズ・装飾を保持する共通経路に統一。
-- **直線/コネクタ:** 高さ0固定をやめ、バウンディングボックスの対角線として正しい角度・長さで描画（`flipH`/`flipV`対応）。
-- **表の結合セル:** `hMerge`/`vMerge` を考慮し、列ずれを解消。
-
-**既知の制限:** Figmaの画像塗りは非等比ストレッチ不可のため、意図的に縦横比を潰した画像（一部のWebモックアップ）はクロップ表示になります。EMF画像はプレースホルダ表示です。
-
-## 2025-12-06: 品質改善と安定化
-
-### 1. エラー解消: "Number must be greater than or equal to 0"
-
-**症状:**
-特定のPPTXファイルをインポート中に、Figmaの `resize` メソッドでエラーが発生し、処理が中断される。
-
-**原因:**
-`shapeConverter.ts` と `tableConverter.ts` において、テキストボックスのサイズを計算する際に、シェイプのサイズから固定のパディング（16pxなど）を単純に減算していた。
-PowerPoint内に存在する非常に小さなシェイプ（例: 高さ5pxの線や装飾）の場合、`5px - 16px = -11px` となり、負の値が `resize()` に渡されていた。
-
-**解決策:**
-テキストボックスのサイズ計算ロジックを改善しました。
-1. **動的パディング:** パディングを固定値ではなく、`Math.min(8, element.width / 4)` のようにシェイプサイズの割合（最大25%）または最大値の小さい方を採用。
-2. **最小サイズ保証:** `Math.max(1, calculatedSize)` を使用して、幅と高さが常に少なくとも1px以上になるように保証。
-
-これにより、どのようなサイズのシェイプでもエラーなく変換処理が完了するようになりました。
-
-### 2. テキスト欠落と色の不整合の修正
-
-**症状:**
-インポートされたスライドで、一部のテキストが表示されず、色がPowerPointの見た目と大きく異なっていた。
-
-**原因:**
-1. **XMLパース:** `fast-xml-parser` の仕様により、テキストノードが `#text` プロパティ以外（直接の値や他のキー）に格納されるケースがあり、それらを抽出できていなかった。
-2. **カラーシステム:** PowerPointのテーマカラー（`tx1`, `bg1`など）や、カラー修飾子（`tint`, `shade`）が実装されておらず、色が正しく計算されていなかった。
-
-**解決策:**
-1. **`xmlUtils.ts` の強化:**
-   - `getTextContent` 関数を拡張し、オブジェクト構造、直接の値、`#text` プロパティなど、あらゆる形式のテキストデータを再帰的に探索して抽出するように修正。
-   - `schemeColorAliases` マッピングを追加し、`tx1` → `dk1` のようなテーマカラーのエイリアスに対応。
-   - `applyColorModifiers` 関数を実装し、`tint`（明度アップ）、`shade`（明度ダウン）、`lumMod`/`lumOff`（輝度変更）の計算ロジックを追加。
-
-2. **コンバーターの改善:**
-   - デフォルトのテキストカラー（黒）とフォントサイズを設定し、スタイル指定がない場合でも可読性を確保。
-
-## 2025-12-06: 初期実装の修正
-
-### DOMParser エラーの解消
-
-**症状:**
-プラグイン実行直後に `ReferenceError: DOMParser is not defined` が発生。
-
-**原因:**
-Figmaプラグインのメインスレッド（Sandbox環境）は純粋なJavaScript環境であり、ブラウザのDOM API（`DOMParser`, `document`, `element`など）が存在しない。初期コードはブラウザ環境を前提とした `DOMParser` を使用していた。
-
-**解決策:**
-1. **ライブラリ変更:** XMLパースにDOM依存のない純粋なJavaScriptライブラリである `fast-xml-parser` を導入。
-2. **ラッパー実装:** `DOMParser` のインターフェースに依存していたコード（`getAttribute`, `getElementsByTagName`など）を、`fast-xml-parser` のオブジェクト構造を操作するユーティリティ関数群（`xmlUtils.ts`）に完全に置き換え。
-
----
-
-## 現在のステータス
-
-- **パース能力:** DOM APIに依存せず、複雑なXML構造を堅牢にパース可能。
-- **表現力:** テーマカラー、グラデーション、テキストスタイル、図形の形状を高い精度で再現。
-- **安定性:** エッジケース（極小シェイプ、空要素など）に対するガード処理により、エラーで停止することなくインポートを完了可能。
-
+Earlier history of the original project: [docs/upstream-log.ja.md](docs/upstream-log.ja.md). Detailed notes for each fix in this fork (Chinese): [docs/dev-log.zh-CN.md](docs/dev-log.zh-CN.md).

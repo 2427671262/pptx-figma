@@ -10,9 +10,11 @@ const htmlTemplatePath = path.join(__dirname, '..', 'src', 'ui.html');
 const htmlTemplate = fs.readFileSync(htmlTemplatePath, 'utf8');
 
 // Inject the bundled JS into the HTML
+// A function replacement, so "$&" and friends inside the bundle are not read as
+// replacement patterns; "</script" inside a string must not end the element.
 const finalHtml = htmlTemplate.replace(
   '<!-- BUNDLED_JS -->',
-  `<script>${js}</script>`
+  () => `<script>${js.replace(/<\/script/gi, '<\\/script')}</script>`
 );
 
 // Write the final HTML

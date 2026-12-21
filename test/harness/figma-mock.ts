@@ -12,7 +12,8 @@
  *
  * After conversion, call serialize() (see serialize.ts) on figma.currentPage.
  */
-import { measureHeight } from './text-measure';
+import { layoutStyled, CharStyle, TextLayout } from './text-measure';
+import { readImageSize, FIGMA_MAX_IMAGE_SIZE } from '../../src/parser/imageSize';
 
 export interface ImageRecord {
   bytes: Uint8Array;
@@ -60,6 +61,12 @@ class MockNode {
   strokeAlign = 'CENTER';
   dashPattern: number[] = [];
   cornerRadius = 0;
+  // Per-corner radii (Figma sets these individually; undefined = use cornerRadius).
+  topLeftRadius?: number;
+  topRightRadius?: number;
+  bottomRightRadius?: number;
+  bottomLeftRadius?: number;
+  effects: any[] = [];
   clipsContent = false;
   // Auto Layout (frames) and Auto Layout child properties.
   layoutMode: 'NONE' | 'VERTICAL' | 'HORIZONTAL' = 'NONE';
@@ -78,6 +85,44 @@ class MockNode {
   minHeight: number | null = null;
   parent: MockNode | null = null;
   children: MockNode[] = [];
+
+  /** Linear part of a mirrored transform (set through relativeTransform). */
+  matrix?: [number, number, number, number];
+
+  get relativeTransform(): number[][] {
+    if (this.matrix) {
+      const [a, b, c, d] = this.matrix;
+      return [[a, b, this.x], [c, d, this.y]];
+    }
+    const r = (this.rotation * Math.PI) / 180;
+    return [[Math.cos(r), Math.sin(r), this.x], [-Math.sin(r), Math.cos(r), this.y]];
+  }
+  /** Like Figma: origin moves to (tx, ty); rotation follows; mirrors are kept. */
+  set relativeTransform(m: number[][]) {
+    const [[a, b, tx], [c, d, ty]] = m;
+    this.x = tx;
+    this.y = ty;
+    // Mirrors and skews (synthetic italic) keep the full linear part.
+    const skewed = Math.abs(a * b + c * d) > 1e-9;
+    if (a * d - b * c < 0 || skewed) {
+      this.matrix = [a, b, c, d];
+      this.rotation = 0;
+    } else {
+      this.matrix = undefined;
+      this.rotation = (Math.atan2(b, a) * 180) / Math.PI;
+    }
+  }
+
+  /** Like Figma: this node's transform composed with every ancestor's. */
+  get absoluteTransform(): number[][] {
+    const m = this.relativeTransform;
+    if (!this.parent) return m;
+    const p = this.parent.absoluteTransform;
+    return [
+      [p[0][0] * m[0][0] + p[0][1] * m[1][0], p[0][0] * m[0][1] + p[0][1] * m[1][1], p[0][0] * m[0][2] + p[0][1] * m[1][2] + p[0][2]],
+      [p[1][0] * m[0][0] + p[1][1] * m[1][0], p[1][0] * m[0][1] + p[1][1] * m[1][1], p[1][0] * m[0][2] + p[1][1] * m[1][2] + p[1][2]],
+    ];
+  }
 
   get absoluteX(): number {
     return this.parent ? this.parent.absoluteX + this.x : this.x;
@@ -144,11 +189,74 @@ class StarNode extends MockNode {
 }
 class LineNode extends MockNode {
   type = 'LINE';
+  strokeCap = 'NONE';
 }
 class VectorNode extends MockNode {
   type = 'VECTOR';
-  vectorPaths: Array<{ windingRule: string; data: string }> = [];
+  private _paths: Array<{ windingRule: string; data: string }> = [];
+  /**
+   * Like Figma: setting paths re-bases them so their bounds start at (0,0),
+   * moves the node by the removed offset and sizes it to the bounds.
+   * (Bounds here include control points; close enough for tests.)
+   */
+  get vectorPaths() { return this._paths; }
+  set vectorPaths(paths: Array<{ windingRule: string; data: string }>) {
+    const nums = (d: string) => (d.match(/-?\d*\.?\d+(?:e-?\d+)?/gi) || []).map(Number);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of paths) {
+      const n = nums(p.data);
+      for (let i = 0; i + 1 < n.length; i += 2) {
+        minX = Math.min(minX, n[i]); maxX = Math.max(maxX, n[i]);
+        minY = Math.min(minY, n[i + 1]); maxY = Math.max(maxY, n[i + 1]);
+      }
+    }
+    if (!Number.isFinite(minX)) { this._paths = paths; return; }
+    this._paths = paths.map((p) => {
+      let k = 0;
+      const data = p.data.replace(/-?\d*\.?\d+(?:e-?\d+)?/gi, (m) => String(Number(m) - (k++ % 2 === 0 ? minX : minY)));
+      return { ...p, data };
+    });
+    this.x += minX;
+    this.y += minY;
+    this.width = maxX - minX;
+    this.height = maxY - minY;
+  }
   strokeCap = 'NONE';
+  /** The path as a network: one vertex per on-curve point, joined in order (enough for open strokes). */
+  get vectorNetwork() {
+    const vertices: Array<{ x: number; y: number; strokeCap: string }> = [];
+    const segments: Array<{ start: number; end: number }> = [];
+    for (const p of this._paths) {
+      let prev = -1, first = -1;
+      for (const m of p.data.matchAll(/([MLCQZ])([^MLCQZ]*)/gi)) {
+        const n = (m[2].match(/-?\d*\.?\d+(?:e-?\d+)?/gi) || []).map(Number);
+        const cmd = m[1].toUpperCase();
+        if (cmd === 'Z') { if (prev >= 0 && first >= 0 && prev !== first) segments.push({ start: prev, end: first }); continue; }
+        if (n.length < 2) continue;
+        vertices.push({ x: n[n.length - 2], y: n[n.length - 1], strokeCap: 'NONE' });
+        const at = vertices.length - 1;
+        if (cmd === 'M') first = at; else if (prev >= 0) segments.push({ start: prev, end: at });
+        prev = at;
+      }
+    }
+    if (this.vertexCaps && this.vertexCaps.length === vertices.length) vertices.forEach((v, i) => { v.strokeCap = this.vertexCaps![i]; });
+    return { vertices, segments, regions: [] };
+  }
+  /** Per-vertex caps from setVectorNetworkAsync (start, end). */
+  vertexCaps?: string[];
+  async setVectorNetworkAsync(net: { vertices: Array<{ x: number; y: number; strokeCap?: string }>; segments: Array<{ start: number; end: number }> }) {
+    // Caps added to a path that is already there (a connector): keep its curves.
+    if (!this._paths.length) {
+      const ox = this.x, oy = this.y;
+      const data = net.segments.map((sg) => {
+        const a = net.vertices[sg.start], b = net.vertices[sg.end];
+        return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
+      }).join(' ');
+      this.vectorPaths = [{ windingRule: 'NONE', data }];
+      this.x = ox; this.y = oy; // network coordinates are kept as given here
+    }
+    this.vertexCaps = net.vertices.map((v) => v.strokeCap || 'NONE');
+  }
   strokeJoin = 'MITER';
 }
 class GroupNode extends MockNode {
@@ -167,6 +275,14 @@ class TextNode extends MockNode {
     // Like Figma: with auto-height, `height` reads back the measured text
     // height, not the box it was resized to.
     let boxHeight = 0;
+    let boxWidth = 0;
+    // WIDTH_AND_HEIGHT: width reads back the widest line.
+    Object.defineProperty(this, 'width', {
+      get: () => (this.textAutoResize === 'WIDTH_AND_HEIGHT' ? this.layout().width : boxWidth),
+      set: (v: number) => { boxWidth = v; },
+      configurable: true,
+      enumerable: true,
+    });
     Object.defineProperty(this, 'height', {
       get: () => (this.textAutoResize === 'HEIGHT' || this.textAutoResize === 'WIDTH_AND_HEIGHT'
         ? this.computedHeight
@@ -202,9 +318,29 @@ class TextNode extends MockNode {
   // Auto-height: recompute when read if enabled.
   get computedHeight(): number {
     if (this.textAutoResize === 'HEIGHT' || this.textAutoResize === 'WIDTH_AND_HEIGHT') {
-      return measureHeight(this.characters, this.dominantFontSize(), this._width || this.width);
+      return this.layout().height;
     }
     return this.height;
+  }
+
+  styleAt(i: number): CharStyle {
+    const last = <T,>(rs: RangeStyle<T>[]): T | undefined => {
+      for (let k = rs.length - 1; k >= 0; k--) if (i >= rs[k].start && i < rs[k].end) return rs[k].value;
+      return undefined;
+    };
+    const font = last(this.rangeFont) ?? this.fontName;
+    return {
+      size: last(this.rangeSize) ?? this.fontSize,
+      family: font.family,
+      bold: /bold|black|heavy|semi/i.test(font.style),
+      lineHeight: last(this.rangeLineHeight) ?? this.lineHeight,
+    };
+  }
+
+  /** Layout as Figma would: wrapped to the box unless the node auto-sizes its width. */
+  layout(): TextLayout {
+    const wrapW = this.textAutoResize === 'WIDTH_AND_HEIGHT' ? null : (this._width || 1);
+    return layoutStyled(this.characters, (i) => this.styleAt(i), wrapW, this.paragraphSpacing || 0);
   }
 
   dominantFontSize(): number {
@@ -234,6 +370,14 @@ class TextNode extends MockNode {
   }
   setRangeLineHeight(start: number, end: number, value: any): void {
     this.rangeLineHeight.push({ start, end, value });
+  }
+  rangeLetterSpacing: Array<{ start: number; end: number; value: any }> = [];
+  rangeTextCase: Array<{ start: number; end: number; value: string }> = [];
+  setRangeLetterSpacing(start: number, end: number, value: any): void {
+    this.rangeLetterSpacing.push({ start, end, value });
+  }
+  setRangeTextCase(start: number, end: number, value: string): void {
+    this.rangeTextCase.push({ start, end, value });
   }
   setRangeFontSizeAll(): void { /* noop */ }
 }
@@ -277,8 +421,23 @@ export const figma = {
   createLine: () => track(new LineNode()),
   createVector: () => track(new VectorNode()),
   createText: () => track(new TextNode()),
+  /** SVG import: a frame of the SVG's size; the harness renders the SVG itself. */
+  createNodeFromSvg: (svg: string) => {
+    const f = track(new FrameNode());
+    const tag = svg.match(/<svg\b[^>]*>/i)?.[0] || '';
+    const num = (n: string) => parseFloat(tag.match(new RegExp(`\\s${n}\\s*=\\s*["']([^"']*)["']`, 'i'))?.[1] || '0');
+    f.width = num('width') || 100;
+    f.height = num('height') || 100;
+    (f as any).svgSource = svg;
+    return f;
+  },
 
   createImage: (bytes: Uint8Array) => {
+    // Real Figma throws for images over 4096 px on either side.
+    const size = readImageSize(bytes);
+    if (size && (size.width > FIGMA_MAX_IMAGE_SIZE || size.height > FIGMA_MAX_IMAGE_SIZE)) {
+      throw new Error('Image is too large');
+    }
     const hash = hashBytes(bytes);
     if (!imageRegistry.has(hash)) imageRegistry.set(hash, { bytes });
     return { hash, getBytesAsync: async () => bytes };
@@ -309,7 +468,7 @@ export const figma = {
 export function resetFigma(): void {
   currentPage.children = [];
   currentPage.selection = [];
-  imageRegistry.clear();
+  // Images persist like real Figma image hashes (figmaImage caches them across slides).
   fontRequests.length = 0;
   warnings.length = 0;
   idCounter = 0;

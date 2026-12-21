@@ -1,6 +1,5 @@
 {
-  "name": "PPTX to Figma",
-  "id": "1579722656902401183",
+  "name": "PPTX ⇄ Figma",
   "api": "1.0.0",
   "main": "dist/code.js",
   "ui": "dist/ui.html",
@@ -12,4 +11,3 @@
     "allowedDomains": ["none"]
   }
 }
-

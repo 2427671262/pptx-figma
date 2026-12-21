@@ -85,3 +85,115 @@ export function measureHeight(text: string, fontSize: number, boxWidth: number):
   const lines = wrapText(text, fontSize, boxWidth);
   return Math.max(1, lines.length) * fontSize * LINE_HEIGHT_FACTOR;
 }
+
+// ---------------------------------------------------------------------------
+// Mixed-style layout (per-character size / family / line height), shared by the
+// figma mock (auto-size) and the SVG renderer so both agree on line breaks.
+// ---------------------------------------------------------------------------
+
+export interface CharStyle {
+  size: number;
+  family?: string;
+  bold?: boolean;
+  /** Figma lineHeight of this character's range. */
+  lineHeight?: { unit: string; value?: number };
+}
+
+/** Figma's AUTO line height for a family, as a multiple of the font size (estimate). */
+export function autoLineRatio(family: string | undefined): number {
+  const f = (family || '').toLowerCase();
+  if (f.startsWith('poppins')) return 1.5;
+  if (f.startsWith('montserrat')) return 1.22;
+  if (f.includes('yahei') || f.includes('pingfang') || f.includes('hei')) return 1.32;
+  return LINE_HEIGHT_FACTOR;
+}
+
+function familyWidth(st: CharStyle): number {
+  const f = (st.family || '').toLowerCase();
+  let k = f.startsWith('poppins') ? 1.12 : f.startsWith('montserrat') ? 1.1 : 1;
+  if (st.bold) k *= 1.05;
+  return k;
+}
+
+function styledCharWidth(ch: string, st: CharStyle): number {
+  return charWidth(ch, st.size) * familyWidth(st);
+}
+
+function lineAdvance(st: CharStyle): number {
+  const lh = st.lineHeight;
+  if (lh && lh.unit === 'PIXELS' && lh.value) return lh.value;
+  if (lh && lh.unit === 'PERCENT' && lh.value) return (st.size * lh.value) / 100;
+  return st.size * autoLineRatio(st.family);
+}
+
+export interface LaidLine {
+  start: number; // char index (inclusive)
+  end: number;   // char index (exclusive, excludes the '\n')
+  width: number;
+  height: number;   // line advance
+  maxSize: number;  // largest font size on the line
+  top: number;      // y offset of the line box from the text top
+}
+
+export interface TextLayout {
+  lines: LaidLine[];
+  width: number;
+  height: number;
+}
+
+/**
+ * Lay out mixed-style text. boxWidth = null means no wrapping (Figma
+ * WIDTH_AND_HEIGHT). paragraphSpacing is added after every '\n' paragraph.
+ */
+export function layoutStyled(
+  chars: string,
+  styleAt: (i: number) => CharStyle,
+  boxWidth: number | null,
+  paragraphSpacing = 0,
+): TextLayout {
+  const lines: LaidLine[] = [];
+  const arr = [...chars];
+  const maxW = boxWidth === null ? Infinity : Math.max(1, boxWidth);
+  let y = 0;
+  let i = 0;
+  const pushLine = (s: number, e: number, endsParagraph: boolean) => {
+    let w = 0, h = 0, ms = 0;
+    for (let k = s; k < e; k++) {
+      const st = styleAt(k);
+      w += styledCharWidth(arr[k], st);
+      h = Math.max(h, lineAdvance(st));
+      ms = Math.max(ms, st.size);
+    }
+    if (s === e) { const st = styleAt(Math.min(s, arr.length - 1)); h = lineAdvance(st); ms = st.size; }
+    // Trailing spaces don't count toward the line's width.
+    for (let k = e - 1; k >= s && arr[k] === ' '; k--) w -= styledCharWidth(' ', styleAt(k));
+    lines.push({ start: s, end: e, width: Math.max(0, w), height: h, maxSize: ms, top: y });
+    y += h + (endsParagraph ? paragraphSpacing : 0);
+  };
+  while (i <= arr.length) {
+    // One paragraph: [i, pe)
+    let pe = i;
+    while (pe < arr.length && arr[pe] !== '\n') pe++;
+    let ls = i, lw = 0, lastBreak = -1;
+    for (let k = i; k < pe; k++) {
+      const cw = styledCharWidth(arr[k], styleAt(k));
+      if (arr[k] === ' ') { lastBreak = k + 1; lw += cw; continue; }
+      if (lw + cw > maxW && k > ls) {
+        const cut = lastBreak > ls ? lastBreak : k;
+        pushLine(ls, cut, false);
+        ls = cut; lw = 0; lastBreak = -1;
+        for (let q = ls; q < k; q++) lw += styledCharWidth(arr[q], styleAt(q));
+      }
+      lw += cw;
+    }
+    pushLine(ls, pe, pe < arr.length);
+    if (pe >= arr.length) break;
+    i = pe + 1;
+  }
+  if (lines.length && paragraphSpacing) {
+    // No spacing after the last paragraph.
+    const last = lines[lines.length - 1];
+    y = last.top + last.height;
+  }
+  return { lines, width: Math.max(0, ...lines.map((l) => l.width)), height: Math.max(1, y) };
+}

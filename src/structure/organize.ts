@@ -111,6 +111,7 @@ function organizeLevel(elements: PPTXElement[], slideArea: number): PPTXElement[
 
 function isContainerCandidate(el: PPTXElement, slideArea: number): boolean {
   if (el.type !== 'shape') return false;
+  if (el.hidden) return false; // a hidden box must not swallow visible content
   if (el.shapeType !== 'rect' && el.shapeType !== 'roundRect') return false;
   if (el.rotation || el.flipH || el.flipV) return false;
   if (el.width <= 0 || el.height <= 0) return false;

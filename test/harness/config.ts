@@ -20,12 +20,16 @@ const DEFAULTS: HarnessConfig = {
 
 export function loadConfig(): HarnessConfig {
   const p = path.resolve(__dirname, 'config.json');
+  let cfg = DEFAULTS;
   if (fs.existsSync(p)) {
     try {
-      return { ...DEFAULTS, ...JSON.parse(fs.readFileSync(p, 'utf8')) };
+      cfg = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(p, 'utf8')) };
     } catch {
       /* ignore */
     }
   }
-  return DEFAULTS;
+  // HARNESS_SCALE overrides the render scale (e.g. to match an external ground truth size).
+  const envScale = Number(process.env.HARNESS_SCALE);
+  if (envScale > 0) cfg = { ...cfg, scale: envScale };
+  return cfg;
 }

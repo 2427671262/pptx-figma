@@ -1,3 +1,4 @@
+import { parseDecorationTree } from './slideParser';
 import {
   PPTXBackground,
   PPTXElement,
@@ -8,6 +9,7 @@ import {
   PlaceholderDef,
   TextStyleDef,
   ConversionContext,
+  PPTXFill,
   emuToPixels,
 } from '../types/pptx';
 import {
@@ -20,6 +22,9 @@ import {
   getAttribute,
   getAttributeAsNumber,
   parseColor,
+  parseFillProperties,
+  parseGradientFill,
+  parseLineProperties,
   resolveThemeFont,
 } from './xmlUtils';
 
@@ -40,158 +45,41 @@ export function parseSlideLayout(
   // Parse background
   const background = parseBackground(doc, relationships, mediaFiles, theme);
 
-  // Parse spTree for placeholders and userDrawn elements
+  // Placeholders define position/style for slides; every other element in the
+  // layout's tree (shapes, pictures, groups, connectors, graphic frames) is a
+  // decoration drawn behind the slide content. Decorations go through the same
+  // element parser as slides, so groups, custom geometry, crops, effects etc.
+  // behave identically.
   const placeholders: PlaceholderDef[] = [];
-  const userDrawnElements: PPTXElement[] = [];
+  let userDrawnElements: PPTXElement[] = [];
 
   const spTree = getElementByLocalName(doc, 'spTree');
   if (spTree) {
-    const children = getChildren(spTree);
-    for (const { name, element } of children) {
+    for (const { name, element } of getChildren(spTree)) {
       const localName = name.includes(':') ? name.split(':')[1] : name;
-      if (localName === 'nvGrpSpPr' || localName === 'grpSpPr') continue;
-
-      if (localName === 'sp') {
-        processLayoutShape(element, placeholders, userDrawnElements, relationships, mediaFiles, theme);
-      } else if (localName === 'pic') {
-        processLayoutPicture(element, userDrawnElements, relationships, mediaFiles);
-      } else if (localName === 'grpSp') {
-        processLayoutGroup(element, userDrawnElements, relationships, mediaFiles, theme);
+      if (localName !== 'sp') continue;
+      const nvSpPr = getChildByLocalName(element, 'nvSpPr');
+      const nvPr = nvSpPr ? getChildByLocalName(nvSpPr, 'nvPr') : null;
+      const ph = nvPr ? getChildByLocalName(nvPr, 'ph') : null;
+      const spPr = getChildByLocalName(element, 'spPr');
+      const xfrm = spPr ? getChildByLocalName(spPr, 'xfrm') : null;
+      if (ph && xfrm) {
+        const phDef = extractPlaceholderDef(ph, xfrm, element, theme);
+        if (phDef) placeholders.push(phDef);
       }
     }
+    userDrawnElements = parseDecorationTree(spTree, createTempContext(relationships, mediaFiles, theme));
   }
 
   return {
     name: layoutName,
     background,
     elements: userDrawnElements,
+    showMasterSp: readShowMasterSp(doc),
     placeholders,
     relationships,
     mediaFiles,
   };
-}
-
-/**
- * Process a shape element in the layout.
- * If it's a placeholder, extract its definition.
- * If it's a userDrawn element, parse it as a renderable element.
- */
-function processLayoutShape(
-  shapeElement: ParsedElement,
-  placeholders: PlaceholderDef[],
-  userDrawnElements: PPTXElement[],
-  relationships: Map<string, string>,
-  mediaFiles: Map<string, Uint8Array>,
-  theme?: PPTXTheme,
-): void {
-  const nvSpPr = getChildByLocalName(shapeElement, 'nvSpPr');
-  if (!nvSpPr) return;
-
-  const nvPr = getChildByLocalName(nvSpPr, 'nvPr');
-  const ph = nvPr ? getChildByLocalName(nvPr, 'ph') : null;
-  const isUserDrawn = nvPr ? getAttribute(nvPr, 'userDrawn') === '1' : false;
-
-  const spPr = getChildByLocalName(shapeElement, 'spPr');
-  const xfrm = spPr ? getChildByLocalName(spPr, 'xfrm') : null;
-
-  if (ph && xfrm) {
-    // Placeholder definition with position
-    const phDef = extractPlaceholderDef(ph, xfrm, shapeElement, theme);
-    if (phDef) {
-      placeholders.push(phDef);
-    }
-  }
-
-  if (isUserDrawn && xfrm) {
-    // userDrawn decoration element - parse as renderable element using a temporary context
-    const tempContext = createTempContext(relationships, mediaFiles, theme);
-    const parsed = parseLayoutElementAsSlideElement(shapeElement, tempContext);
-    if (parsed) {
-      userDrawnElements.push(parsed);
-    }
-  } else if (!ph && !isUserDrawn && xfrm) {
-    // Non-placeholder, non-userDrawn layout elements (e.g. static decorations)
-    // These also need to be rendered
-    const tempContext = createTempContext(relationships, mediaFiles, theme);
-    const parsed = parseLayoutElementAsSlideElement(shapeElement, tempContext);
-    if (parsed) {
-      userDrawnElements.push(parsed);
-    }
-  }
-}
-
-/**
- * Process a picture element in the layout as a userDrawn element.
- */
-function processLayoutPicture(
-  picElement: ParsedElement,
-  userDrawnElements: PPTXElement[],
-  relationships: Map<string, string>,
-  mediaFiles: Map<string, Uint8Array>,
-): void {
-  const nvPicPr = getChildByLocalName(picElement, 'nvPicPr');
-  const nvPr = nvPicPr ? getChildByLocalName(nvPicPr, 'nvPr') : null;
-  const isUserDrawn = nvPr ? getAttribute(nvPr, 'userDrawn') === '1' : false;
-  if (!isUserDrawn) return;
-
-  const spPr = getChildByLocalName(picElement, 'spPr');
-  const xfrm = spPr ? getChildByLocalName(spPr, 'xfrm') : null;
-  if (!xfrm) return;
-
-  const position = parseTransformBasic(xfrm);
-  if (!position) return;
-
-  const blipFill = getChildByLocalName(picElement, 'blipFill');
-  if (!blipFill) return;
-  const blip = getChildByLocalName(blipFill, 'blip');
-  if (!blip) return;
-
-  const rEmbed = getAttribute(blip, 'embed', 'r');
-  if (!rEmbed) return;
-
-  const imagePath = relationships.get(rEmbed);
-  if (!imagePath) return;
-  const imageData = mediaFiles.get(imagePath);
-  if (!imageData) return;
-
-  const ext = imagePath.split('.').pop()?.toLowerCase() || 'png';
-  const mimeTypes: Record<string, string> = {
-    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
-    gif: 'image/gif', svg: 'image/svg+xml', emf: 'image/emf',
-  };
-
-  const cNvPr = nvPicPr ? getChildByLocalName(nvPicPr, 'cNvPr') : null;
-  const name = cNvPr ? getAttribute(cNvPr, 'name') || undefined : undefined;
-
-  userDrawnElements.push({
-    type: 'image',
-    ...position,
-    name,
-    imageData,
-    mimeType: mimeTypes[ext] || 'image/png',
-  });
-}
-
-/**
- * Process a group element in the layout.
- */
-function processLayoutGroup(
-  grpElement: ParsedElement,
-  userDrawnElements: PPTXElement[],
-  relationships: Map<string, string>,
-  mediaFiles: Map<string, Uint8Array>,
-  theme?: PPTXTheme,
-): void {
-  const nvGrpSpPr = getChildByLocalName(grpElement, 'nvGrpSpPr');
-  const nvPr = nvGrpSpPr ? getChildByLocalName(nvGrpSpPr, 'nvPr') : null;
-  const isUserDrawn = nvPr ? getAttribute(nvPr, 'userDrawn') === '1' : false;
-  if (!isUserDrawn) return;
-
-  const tempContext = createTempContext(relationships, mediaFiles, theme);
-  const parsed = parseLayoutElementAsSlideElement(grpElement, tempContext);
-  if (parsed) {
-    userDrawnElements.push(parsed);
-  }
 }
 
 /**
@@ -225,24 +113,16 @@ function extractPlaceholderDef(
  */
 function extractDefaultTextStyle(shapeElement: ParsedElement, theme?: PPTXTheme): TextStyleDef | undefined {
   const txBody = getChildByLocalName(shapeElement, 'txBody');
-  if (!txBody) return undefined;
-
-  const lstStyle = getChildByLocalName(txBody, 'lstStyle');
+  const lstStyle = txBody ? getChildByLocalName(txBody, 'lstStyle') : null;
   if (!lstStyle) return undefined;
-
-  const lvl1pPr = getChildByLocalName(lstStyle, 'lvl1pPr');
-  if (!lvl1pPr) return undefined;
-
-  const defRPr = getChildByLocalName(lvl1pPr, 'defRPr');
-  if (!defRPr) return undefined;
-
-  return parseTextStyleFromRPr(defRPr, theme);
+  const lvl1 = parseListStyleLevels(lstStyle, theme)[0];
+  return lvl1 && Object.keys(lvl1).length ? lvl1 : undefined;
 }
 
 /**
  * Parse text style from a run properties element (defRPr or rPr).
  */
-function parseTextStyleFromRPr(rPr: ParsedElement, theme?: PPTXTheme): TextStyleDef {
+export function parseTextStyleFromRPr(rPr: ParsedElement, theme?: PPTXTheme): TextStyleDef {
   const style: TextStyleDef = {};
 
   const sz = getAttributeAsNumber(rPr, 'sz', 0);
@@ -250,15 +130,14 @@ function parseTextStyleFromRPr(rPr: ParsedElement, theme?: PPTXTheme): TextStyle
     style.fontSize = sz / 100;
   }
 
+  // b / i are tri-state: absent inherits, "0" explicitly turns the style off.
   const b = getAttribute(rPr, 'b');
-  if (b === '1' || b === 'true') {
-    style.fontWeight = 'bold';
-  }
+  if (b === '1' || b === 'true') style.fontWeight = 'bold';
+  else if (b === '0' || b === 'false') style.fontWeight = 'normal';
 
   const i = getAttribute(rPr, 'i');
-  if (i === '1' || i === 'true') {
-    style.fontStyle = 'italic';
-  }
+  if (i === '1' || i === 'true') style.fontStyle = 'italic';
+  else if (i === '0' || i === 'false') style.fontStyle = 'normal';
 
   const latin = getChildByLocalName(rPr, 'latin');
   if (latin) {
@@ -275,8 +154,66 @@ function parseTextStyleFromRPr(rPr: ParsedElement, theme?: PPTXTheme): TextStyle
   if (solidFill) {
     style.color = parseColor(solidFill, theme?.colors);
   }
+  const gradFill = getChildByLocalName(rPr, 'gradFill');
+  if (gradFill && !solidFill) {
+    const g = parseGradientFill(gradFill, theme?.colors);
+    if (g) style.gradient = g as PPTXFill;
+  }
 
   return style;
+}
+
+const ALIGNMENTS: Record<string, TextStyleDef['alignment']> = { l: 'left', ctr: 'center', r: 'right', just: 'justify', dist: 'justify' };
+
+/** Style of one list-style level (<a:lvlNpPr> / <a:defPPr>): its algn plus its defRPr. */
+export function parseParagraphLevelStyle(pPr: ParsedElement, theme?: PPTXTheme): TextStyleDef {
+  const defRPr = getChildByLocalName(pPr, 'defRPr');
+  const style: TextStyleDef = defRPr ? parseTextStyleFromRPr(defRPr, theme) : {};
+  Object.assign(style, parseLineSpacing(pPr));
+  const algn = getAttribute(pPr, 'algn');
+  if (algn && ALIGNMENTS[algn]) style.alignment = ALIGNMENTS[algn];
+  return style;
+}
+
+/**
+ * Parse a list style (<a:lstStyle>, <p:titleStyle>, <p:bodyStyle>, ...) into nine
+ * level styles. defPPr, when present, is the base every level builds on.
+ */
+export function parseListStyleLevels(styleElement: ParsedElement, theme?: PPTXTheme): TextStyleDef[] {
+  const defPPr = getChildByLocalName(styleElement, 'defPPr');
+  const base = defPPr ? parseParagraphLevelStyle(defPPr, theme) : undefined;
+  const levels: TextStyleDef[] = [];
+  for (let level = 1; level <= 9; level++) {
+    const lvlPPr = getChildByLocalName(styleElement, `lvl${level}pPr`);
+    levels.push(mergeTextStyles(base, lvlPPr ? parseParagraphLevelStyle(lvlPPr, theme) : undefined) || {});
+  }
+  return levels;
+}
+
+/** Merge two text styles; keys defined in `over` win over `base`. */
+export function mergeTextStyles(base?: TextStyleDef, over?: TextStyleDef): TextStyleDef | undefined {
+  if (!base) return over;
+  if (!over) return base;
+  const merged: TextStyleDef = { ...base };
+  for (const [k, v] of Object.entries(over)) {
+    if (v !== undefined) (merged as any)[k] = v;
+  }
+  // A text fill is either a color or a gradient: the more specific level wins.
+  if (over.gradient && !over.color) delete merged.color;
+  if (over.color && !over.gradient) delete merged.gradient;
+  if (over.lineSpacingPts !== undefined && over.lineSpacing === undefined) delete merged.lineSpacing;
+  if (over.lineSpacing !== undefined && over.lineSpacingPts === undefined) delete merged.lineSpacingPts;
+  return merged;
+}
+
+/**
+ * Read the root element's showMasterSp flag (sld / sldLayout). Absent means true.
+ * On a layout, "0" hides the master's graphics; on a slide ("Hide background
+ * graphics"), "0" hides both master and layout graphics.
+ */
+export function readShowMasterSp(doc: ParsedElement): boolean {
+  const root = getElementByLocalName(doc, 'sldLayout') || getElementByLocalName(doc, 'sld');
+  return !root || getAttribute(root, 'showMasterSp') !== '0';
 }
 
 /**
@@ -285,8 +222,15 @@ function parseTextStyleFromRPr(rPr: ParsedElement, theme?: PPTXTheme): TextStyle
 export function parseSlideMaster(
   xml: string,
   theme?: PPTXTheme,
+  relationships: Map<string, string> = new Map(),
+  mediaFiles: Map<string, Uint8Array> = new Map(),
 ): SlideMasterInfo {
   const doc = parseXML(xml);
+
+  // Non-placeholder shapes on the master (logos, bands, backgrounds drawn as
+  // shapes) appear on every slide unless a layout/slide hides master graphics.
+  const spTree = getElementByLocalName(doc, 'spTree');
+  const elements = spTree ? parseDecorationTree(spTree, createTempContext(relationships, mediaFiles, theme)) : [];
 
   // Parse background
   const bgElement = getElementByLocalName(doc, 'bg');
@@ -305,6 +249,7 @@ export function parseSlideMaster(
     background,
     textStyles,
     colors: theme?.colors || new Map(),
+    elements,
   };
 }
 
@@ -334,24 +279,7 @@ function parseMasterTextStyles(doc: ParsedElement, theme?: PPTXTheme): MasterTex
  * Parse level-based text styles (lvl1pPr through lvl9pPr).
  */
 function parseLevelStyles(styleElement: ParsedElement, theme?: PPTXTheme): TextStyleDef[] {
-  const styles: TextStyleDef[] = [];
-
-  for (let level = 1; level <= 9; level++) {
-    const lvlPPr = getChildByLocalName(styleElement, `lvl${level}pPr`);
-    if (!lvlPPr) {
-      styles.push({});
-      continue;
-    }
-
-    const defRPr = getChildByLocalName(lvlPPr, 'defRPr');
-    if (defRPr) {
-      styles.push(parseTextStyleFromRPr(defRPr, theme));
-    } else {
-      styles.push({});
-    }
-  }
-
-  return styles;
+  return parseListStyleLevels(styleElement, theme);
 }
 
 /**
@@ -477,185 +405,24 @@ function createTempContext(
   };
 }
 
-/**
- * Re-use the slideParser's parseSlide to parse a single layout shape element.
- * We wrap it in a minimal spTree and parse it as a slide.
- * 
- * Since we can't easily import internal functions from slideParser,
- * we do a direct parse here for common element types.
- */
-function parseLayoutElementAsSlideElement(
-  element: ParsedElement,
-  context: ConversionContext,
-): PPTXElement | null {
-  // Use the parseSlide utility by constructing a minimal XML-like structure.
-  // Instead, we manually extract common element data here.
-  return parseLayoutShapeDirectly(element, context);
+/** lnSpc of a paragraph-properties element: a multiple of single spacing, or exact points. */
+export function parseLineSpacing(pPr: ParsedElement): { lineSpacing?: number; lineSpacingPts?: number } {
+  const lnSpc = getChildByLocalName(pPr, 'lnSpc');
+  if (!lnSpc) return {};
+  const pct = getChildByLocalName(lnSpc, 'spcPct');
+  if (pct) return { lineSpacing: getAttributeAsNumber(pct, 'val', 100000) / 100000 };
+  const pts = getChildByLocalName(lnSpc, 'spcPts');
+  if (pts) return { lineSpacingPts: getAttributeAsNumber(pts, 'val', 0) / 100 };
+  return {};
 }
 
-/**
- * Directly parse a layout shape into a PPTXElement (text or shape).
- */
-function parseLayoutShapeDirectly(
-  shapeElement: ParsedElement,
-  context: ConversionContext,
-): PPTXElement | null {
-  const spPr = getChildByLocalName(shapeElement, 'spPr');
-  if (!spPr) return null;
-
-  const xfrm = getChildByLocalName(spPr, 'xfrm');
-  if (!xfrm) return null;
-
-  const position = parseTransformBasic(xfrm);
-  if (!position) return null;
-
-  const nvSpPr = getChildByLocalName(shapeElement, 'nvSpPr');
-  const cNvPr = nvSpPr ? getChildByLocalName(nvSpPr, 'cNvPr') : null;
-  const name = cNvPr ? getAttribute(cNvPr, 'name') || undefined : undefined;
-
-  const txBody = getChildByLocalName(shapeElement, 'txBody');
-  const prstGeom = getChildByLocalName(spPr, 'prstGeom');
-
-  // Parse text content if present
-  if (txBody) {
-    const paragraphs = parseLayoutTxBody(txBody, context);
-    if (paragraphs.length > 0) {
-      return {
-        type: 'text' as const,
-        ...position,
-        name,
-        paragraphs,
-      };
-    }
-  }
-
-  // Otherwise return as a shape
-  const prst = prstGeom ? getAttribute(prstGeom, 'prst') : 'rect';
-  return {
-    type: 'shape' as const,
-    ...position,
-    name,
-    shapeType: 'rect' as const,
-    fill: parseSimpleFill(spPr, context.theme?.colors),
-  };
-}
-
-/**
- * Parse text body from a layout element.
- */
-function parseLayoutTxBody(
-  txBody: ParsedElement,
-  context: ConversionContext,
-): Array<{
-  runs: Array<{
-    text: string;
-    fontFamily?: string;
-    fontSize?: number;
-    fontWeight?: 'normal' | 'bold';
-    fontStyle?: 'normal' | 'italic';
-    textDecoration?: 'none' | 'underline' | 'strikethrough';
-    color?: string;
-  }>;
-  alignment?: 'left' | 'center' | 'right' | 'justify';
-}> {
-  const paragraphs: Array<{
-    runs: Array<{
-      text: string;
-      fontFamily?: string;
-      fontSize?: number;
-      fontWeight?: 'normal' | 'bold';
-      fontStyle?: 'normal' | 'italic';
-      textDecoration?: 'none' | 'underline' | 'strikethrough';
-      color?: string;
-    }>;
-    alignment?: 'left' | 'center' | 'right' | 'justify';
-  }> = [];
-
-  const pElements = getChildrenByLocalName(txBody, 'p');
-  for (const pElement of pElements) {
-    const runs: Array<{
-      text: string;
-      fontFamily?: string;
-      fontSize?: number;
-      fontWeight?: 'normal' | 'bold';
-      fontStyle?: 'normal' | 'italic';
-      textDecoration?: 'none' | 'underline' | 'strikethrough';
-      color?: string;
-    }> = [];
-
-    const pPr = getChildByLocalName(pElement, 'pPr');
-    let alignment: 'left' | 'center' | 'right' | 'justify' | undefined;
-    if (pPr) {
-      const algn = getAttribute(pPr, 'algn');
-      if (algn === 'ctr') alignment = 'center';
-      else if (algn === 'r') alignment = 'right';
-      else if (algn === 'just') alignment = 'justify';
-      else alignment = 'left';
-    }
-
-    const children = getChildren(pElement);
-    for (const { name: childName, element: childEl } of children) {
-      const localName = childName.includes(':') ? childName.split(':')[1] : childName;
-      if (localName === 'r') {
-        const run = parseLayoutTextRun(childEl, context);
-        if (run) runs.push(run);
-      }
-    }
-
-    if (runs.length > 0) {
-      paragraphs.push({ runs, alignment });
-    }
-  }
-
-  return paragraphs;
-}
-
-/**
- * Parse a single text run from a layout element.
- */
-function parseLayoutTextRun(
-  rElement: ParsedElement,
-  context: ConversionContext,
-): {
-  text: string;
-  fontFamily?: string;
-  fontSize?: number;
-  fontWeight?: 'normal' | 'bold';
-  fontStyle?: 'normal' | 'italic';
-  textDecoration?: 'none' | 'underline' | 'strikethrough';
-  color?: string;
-} | null {
-  const tElement = getChildByLocalName(rElement, 't');
-  let text = '';
-  if (tElement) {
-    if (typeof tElement === 'string') text = tElement;
-    else if (typeof tElement === 'number') text = String(tElement);
-    else if (tElement['#text'] !== undefined) text = String(tElement['#text']);
-  }
-  if (!text) return null;
-
-  const rPr = getChildByLocalName(rElement, 'rPr');
-  const style = rPr ? parseTextStyleFromRPr(rPr, context.theme) : {};
-
-  return {
-    text,
-    ...style,
-  };
-}
-
-/**
- * Simple fill parser for layout elements.
- */
-function parseSimpleFill(
-  spPr: ParsedElement,
-  themeColors?: Map<string, string>,
-): { type: 'solid' | 'none'; color?: string } {
-  if (getChildByLocalName(spPr, 'noFill') !== null) {
-    return { type: 'none' };
-  }
-  const solidFill = getChildByLocalName(spPr, 'solidFill');
-  if (solidFill !== null) {
-    return { type: 'solid', color: parseColor(solidFill, themeColors) };
-  }
-  return { type: 'none' };
+/** spcBef / spcAft in points (percent-of-line forms are converted with the given font size). */
+export function parseParagraphSpace(pPr: ParsedElement, tag: 'spcBef' | 'spcAft', fontSize = 18): number | undefined {
+  const el = getChildByLocalName(pPr, tag);
+  if (!el) return undefined;
+  const pts = getChildByLocalName(el, 'spcPts');
+  if (pts) return getAttributeAsNumber(pts, 'val', 0) / 100;
+  const pct = getChildByLocalName(el, 'spcPct');
+  if (pct) return (getAttributeAsNumber(pct, 'val', 0) / 100000) * fontSize * 1.2;
+  return undefined;
 }

@@ -5,6 +5,8 @@ import { planVerticalStack, applyVerticalStack, StackEntry, lastRejectReason } f
 import { convertImageElement } from './imageConverter';
 import { convertTableElement } from './tableConverter';
 import { convertChartElement } from './chartConverter';
+import { applyEffects, rotateAboutCenter, boxCenter } from './visualUtils';
+import { reportIssue } from './issues';
 
 /**
  * Convert PPTX group element to Figma group
@@ -34,9 +36,12 @@ export async function convertGroupElement(
   group.name = element.name || 'Group';
 
   // Group rotation rotates all children about the group center (matches PPTX).
-  if (element.rotation) {
-    group.rotation = -element.rotation;
-  }
+  // PowerPoint turns a group about the centre of its own box, which can be
+  // larger than the union of its children (Figma's group bounds).
+  rotateAboutCenter(group, element.rotation, boxCenter(element));
+
+  // Group-level effects (grpSpPr/effectLst) apply to the union of the children.
+  applyEffects(group, element.effects, element.width, element.height);
 
   return group;
 }
@@ -75,8 +80,11 @@ export async function convertContainerElement(
   // background layer instead, so the look is unchanged.
   const hasText = !!shape.text && paragraphsToPlainText(shape.text).trim().length > 0;
   const hasStroke = !!shape.stroke && shape.stroke.width > 0;
+  // A frame's shadow would also be cast by its children, so a box with effects
+  // stays a separate background layer, like bordered boxes.
+  const hasEffects = !!shape.effects && shape.effects.length > 0;
   let background: SceneNode | null = null;
-  if (!hasText && !hasStroke) {
+  if (!hasText && !hasStroke && !hasEffects) {
     styleFrameLikeRectangle(frame, shape);
   } else {
     background = await convertShapeElement(
@@ -119,28 +127,40 @@ export async function convertElement(
   progressCallback?: (message: string) => void
 ): Promise<SceneNode | null> {
   try {
-    switch (element.type) {
-      case 'text':
-        return await convertTextElement(element, parent);
-      case 'shape':
-        return await convertShapeElement(element, parent);
-      case 'image':
-        return await convertImageElement(element, parent);
-      case 'table':
-        return await convertTableElement(element, parent);
-      case 'chart':
-        return await convertChartElement(element, parent);
-      case 'group':
-        return await convertGroupElement(element, parent, progressCallback);
-      case 'container':
-        return await convertContainerElement(element, parent, progressCallback);
-      default:
-        console.warn('Unknown element type:', (element as any).type);
-        return null;
-    }
+    const node = await convertByType(element, parent, progressCallback);
+    // Hidden in PowerPoint (Selection Pane): keep the layer, but hidden.
+    if (node && element.hidden) node.visible = false;
+    return node;
   } catch (error) {
     console.error('Error converting element:', error);
+    reportIssue({ name: element.name || '(unnamed)', type: element.type, error: error instanceof Error ? error.message : String(error) });
     return null;
+  }
+}
+
+async function convertByType(
+  element: PPTXElement,
+  parent: FrameNode | GroupNode,
+  progressCallback?: (message: string) => void
+): Promise<SceneNode | null> {
+  switch (element.type) {
+    case 'text':
+      return await convertTextElement(element, parent);
+    case 'shape':
+      return await convertShapeElement(element, parent);
+    case 'image':
+      return await convertImageElement(element, parent);
+    case 'table':
+      return await convertTableElement(element, parent);
+    case 'chart':
+      return await convertChartElement(element, parent);
+    case 'group':
+      return await convertGroupElement(element, parent, progressCallback);
+    case 'container':
+      return await convertContainerElement(element, parent, progressCallback);
+    default:
+      console.warn('Unknown element type:', (element as any).type);
+      return null;
   }
 }
 
