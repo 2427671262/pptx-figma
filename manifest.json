@@ -1,13 +1,19 @@
 {
   "name": "PPTX ⇄ Figma",
+  "id": "1716722629989846982",
   "api": "1.0.0",
   "main": "dist/code.js",
   "ui": "dist/ui.html",
   "capabilities": [],
   "enableProposedApi": false,
-  "editorType": ["figma", "slides"],
+  "editorType": [
+    "figma",
+    "slides"
+  ],
   "documentAccess": "dynamic-page",
   "networkAccess": {
-    "allowedDomains": ["none"]
+    "allowedDomains": [
+      "none"
+    ]
   }
 }

@@ -12,6 +12,8 @@ A Figma plugin that imports PowerPoint files as editable layers, and exports Fig
 
 This project is a fork of [iori73/pptx-to-design](https://github.com/iori73/pptx-to-design) (MIT). See [Credits](#credits).
 
+![Importing the sample deck and exporting it again](docs/demo.gif)
+
 ## How close is it?
 
 Fidelity is measured against PowerPoint's own render of each slide: the share of pixels that differ by more than 40/255 on any channel. Lower is better.

@@ -109,7 +109,29 @@ def cover():
     out.save(os.path.join(HERE, 'cover-1920x1080.png'))
 
 
+def carousel(index, slide, title, subtitle):
+    """One carousel picture (1920x1080): PowerPoint's render beside the frame the plugin made in Figma."""
+    W, H = 1920 * S, 1080 * S
+    im = Image.new('RGB', (W, H), BG)
+    d = ImageDraw.Draw(im)
+    d.text((110 * S, 110 * S), title, font=font(72 * S, True), fill=INK)
+    d.text((112 * S, 216 * S), subtitle, font=font(34 * S), fill=MUTED)
+    gt = os.path.join(ROOT, 'test', 'fixtures', 'sample', 'ground-truth', 'slide-%02d.png' % slide)
+    real = os.path.join(HERE, 'figma-render-slide-%02d.png' % slide)
+    left = (110 * S, 340 * S, 900 * S, 340 * S + 500 * S)
+    right = (1020 * S, 340 * S, 1810 * S, 340 * S + 500 * S)
+    card(im, d, left, gt, 'PowerPoint', WARM)
+    card(im, d, right, real, 'Figma  ·  editable layers', COOL)
+    arrow(d, 922 * S, 998 * S, 566 * S, WARM, 7 * S, 20 * S)
+    arrow(d, 998 * S, 922 * S, 608 * S, COOL, 7 * S, 20 * S)
+    d.text((112 * S, 900 * S), 'Left: PowerPoint\'s own render of the sample deck.  Right: a screenshot of the frame the plugin created.', font=font(26 * S), fill=MUTED)
+    im.resize((1920, 1080), Image.LANCZOS).save(os.path.join(HERE, 'carousel-%d.png' % index))
+
+
 if __name__ == '__main__':
     icon()
     cover()
-    print('wrote store/icon-128.png and store/cover-1920x1080.png')
+    carousel(1, 4, 'Shapes, flips and rotation', 'Preset shapes are drawn from their real outlines, mirrored and turned like the original.')
+    carousel(2, 3, 'Tables keep their style', 'Header rows, banding, borders, merged cells and cell margins come from the deck.')
+    carousel(3, 8, 'SmartArt stays editable', 'Diagrams arrive as shapes and text, not as a flat picture.')
+    print('wrote store/icon-128.png, store/cover-1920x1080.png and store/carousel-1..3.png')

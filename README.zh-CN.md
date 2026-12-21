@@ -12,6 +12,8 @@
 
 本项目 fork 自 [iori73/pptx-to-design](https://github.com/iori73/pptx-to-design)（MIT），见[致谢](#致谢)。
 
+![导入示例 PPT 再导出的演示](docs/demo.gif)
+
 ## 还原度
 
 以 PowerPoint 自己渲染的每页图片为基准，统计任一颜色通道相差超过 40/255 的像素占比，越低越好。

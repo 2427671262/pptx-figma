@@ -1,6 +1,6 @@
 # Figma Community listing
 
-Copy for the publish dialog. Art: `icon-128.png` (icon, 128 × 128), `cover-1920x1080.png` (thumbnail, 1920 × 1080). `figma-render-slide-06.png` is the screenshot of a frame the plugin made in Figma that the cover uses. Regenerate both with `python store/make_art.py`.
+Copy for the publish dialog. Art: `icon-128.png` (icon, 128 × 128), `cover-1920x1080.png` (thumbnail, 1920 × 1080). `figma-render-slide-06.png` is the screenshot of a frame the plugin made in Figma that the cover uses. `carousel-1..3.png` are the carousel pictures. Regenerate all of them with `python store/make_art.py`. Testing video link for reviewers: https://github.com/2427671262/pptx-figma/blob/main/docs/demo.gif
 
 ## English
 
